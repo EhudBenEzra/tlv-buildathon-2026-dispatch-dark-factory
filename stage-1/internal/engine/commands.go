@@ -144,7 +144,7 @@ func (e *Engine) locked(cmd command) (Response, uint64) {
 	// Every response from here on is final: remember it under the key.
 	reply := &idemRecord{
 		Scope:    key.scope,
-		Key:      key.key,
+		Key:      []byte(key.key),
 		Path:     cmd.call.Path,
 		Request:  string(canonical),
 		Status:   resp.Status,

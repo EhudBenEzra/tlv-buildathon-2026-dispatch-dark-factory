@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 
 	"dispatch/internal/model"
 )
@@ -137,7 +138,7 @@ func internalError(what string, err error) Response {
 
 const (
 	exportFormat  = "dispatch.state"
-	exportVersion = 1
+	exportVersion = 2
 	maxStateBytes = 1 << 30
 )
 
@@ -196,7 +197,7 @@ func decodeExport(fields map[string]any) (*snapshot, error) {
 	version, _ := fields["version"].(json.Number)
 	sum, _ := fields["sha256"].(string)
 	data, _ := fields["state"].(string)
-	if len(fields) != 4 || format != exportFormat || version.String() != "1" {
+	if len(fields) != 4 || format != exportFormat || version.String() != strconv.Itoa(exportVersion) {
 		return nil, errors.New("unrecognised envelope")
 	}
 	if sum != digest(data) {

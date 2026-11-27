@@ -54,9 +54,16 @@ func (c caller) scope() string {
 type idemKey struct{ scope, key string }
 
 // idemRecord is a completed response that a repeat of its request must receive.
+//
+// The journal and the export are JSON, whose strings hold only Unicode text, so
+// anything a client can choose byte by byte must not be stored as a string. That
+// is the key alone: it is a raw header value and need not be UTF-8. A byte slice
+// travels as base64 and comes back unchanged. The other strings are Unicode by
+// construction: ids and request fields come from bodies that are checked for it,
+// and the path is a route made of those ids.
 type idemRecord struct {
 	Scope    string `json:"scope"`
-	Key      string `json:"key"`
+	Key      []byte `json:"key_bytes"`
 	Path     string `json:"path"`
 	Request  string `json:"request"` // canonical form of the request body
 	Status   int    `json:"status"`
@@ -223,7 +230,7 @@ func buildState(s *snapshot) (*state, error) {
 		if r == nil {
 			return nil, errors.New("missing reply")
 		}
-		k := idemKey{r.Scope, r.Key}
+		k := idemKey{r.Scope, string(r.Key)}
 		if _, dup := st.replies[k]; dup {
 			return nil, errors.New("duplicate reply")
 		}

@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -94,10 +95,11 @@ func TestDegenerateDaysStayFast(t *testing.T) {
 			exported := e.Export()
 			exporting := time.Since(start)
 			var doc map[string]any
-			if err := json.Unmarshal(exported.Body, &doc); err != nil {
+			dec := json.NewDecoder(bytes.NewReader(exported.Body))
+			dec.UseNumber()
+			if err := dec.Decode(&doc); err != nil {
 				t.Fatal(err)
 			}
-			doc["version"] = json.Number("1")
 			if r := e.Import(doc); r.Status != 204 {
 				t.Fatalf("import: %s", r.Body)
 			}

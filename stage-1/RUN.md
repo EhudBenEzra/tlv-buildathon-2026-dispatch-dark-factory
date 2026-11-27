@@ -56,6 +56,11 @@ answer without durability.
 is one opaque string, so a client may re-serialise the document; anything else that differs
 from what the service produced is refused.
 
+**Exact storage.** The journal and the export are JSON, which holds only Unicode strings.
+An `Idempotency-Key` is a raw header value that need not be UTF-8, so it is stored as bytes.
+Strings in request bodies must be Unicode text: invalid UTF-8, or an escape for half of a
+surrogate pair, makes the body malformed (`422`).
+
 **Dispatch policy.** Accepted orders wait in a tentative queue per courier. A queue scores
 the value its orders will earn minus the price of the courier time it uses.
 

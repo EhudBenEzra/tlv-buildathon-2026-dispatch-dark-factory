@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"dispatch/internal/engine"
@@ -13,14 +14,49 @@ import (
 )
 
 // parseJSON parses exactly one JSON value. Numbers stay as json.Number so that
-// integers are never rounded, and objects with a repeated field are rejected.
+// integers are never rounded, strings must be Unicode text so that they are
+// never altered, and objects with a repeated field are rejected.
 func parseJSON(data []byte) (any, error) {
 	if !utf8.Valid(data) || !json.Valid(data) {
 		return nil, errors.New("not valid JSON")
 	}
+	if unpairedSurrogate(data) {
+		return nil, errors.New("a string escapes half of a surrogate pair")
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	return parseValue(dec)
+}
+
+// unpairedSurrogate reports whether valid JSON text escapes one half of a UTF-16
+// surrogate pair without the other. Such a string is not Unicode text: the
+// decoder would replace the half with U+FFFD, making different strings equal.
+func unpairedSurrogate(data []byte) bool {
+	// In valid JSON a backslash only starts an escape inside a string, and \u is
+	// always followed by four hexadecimal digits and, later, a closing quote.
+	escaped := func(at int) rune {
+		n, _ := strconv.ParseUint(string(data[at:at+4]), 16, 32)
+		return rune(n)
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		i++ // the escaped character, which may itself be a backslash
+		if data[i] != 'u' {
+			continue
+		}
+		first := escaped(i + 1)
+		i += 4
+		if !utf16.IsSurrogate(first) {
+			continue
+		}
+		if data[i+1] != '\\' || data[i+2] != 'u' || utf16.DecodeRune(first, escaped(i+3)) == utf8.RuneError {
+			return true
+		}
+		i += 6
+	}
+	return false
 }
 
 func parseValue(dec *json.Decoder) (any, error) {
