@@ -111,69 +111,28 @@ func (c *client) report() {
 	}
 }
 
-type job struct {
-	courier int
-	order   string
-	event   string
-	at      int64
+// courier is what the load tool knows of a courier app.
+type courier struct {
+	location model.Location
+	heading  engine.StopView // the stop it is travelling to
+	underway bool
+	arrival  int64
 }
 
 type run struct {
 	c        *client
 	day      sim.Day
 	mu       sync.Mutex
-	location []model.Location
-	index    map[string]int
+	couriers []courier
 	drops    map[string]model.Location
 	pickups  map[string]model.Location
 	ready    map[string]int64
-	due      []job
+	orders   []string
 	keys     atomic.Int64
 	counts   map[int]int
 }
 
 func (r *run) key() string { return "k" + strconv.FormatInt(r.keys.Add(1), 10) }
-
-// dispatched schedules what the courier apps do with the dispatches of a response.
-func (r *run) dispatched(at int64, body []byte) {
-	var list struct {
-		Dispatches []engine.DispatchView `json:"dispatches"`
-	}
-	if err := json.Unmarshal(body, &list); err != nil {
-		log.Fatal(err)
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	for _, d := range list.Dispatches {
-		ci := r.index[d.CourierID]
-		// The drop-off may not be known yet if the response that created the
-		// order is still on its way; the job is completed when it is used.
-		r.due = append(r.due, job{courier: ci, order: d.OrderID, event: "", at: at})
-	}
-}
-
-// resolve turns new dispatches into the two reports that follow them.
-func (r *run) resolve() {
-	var out []job
-	for _, j := range r.due {
-		if j.event != "" {
-			out = append(out, j)
-			continue
-		}
-		pickupAt, known := r.pickups[j.order]
-		if !known {
-			out = append(out, j)
-			continue
-		}
-		pickup := max(j.at+model.Travel(r.location[j.courier], pickupAt), r.ready[j.order])
-		deliver := pickup + model.Travel(pickupAt, r.drops[j.order])
-		r.location[j.courier] = r.drops[j.order]
-		out = append(out,
-			job{j.courier, j.order, engine.EventPickedUp, pickup},
-			job{j.courier, j.order, engine.EventDelivered, deliver})
-	}
-	r.due = out
-}
 
 func (r *run) place(i int, at int64) {
 	o := r.day.Orders[i]
@@ -195,10 +154,10 @@ func (r *run) place(i int, at int64) {
 		log.Fatal(err)
 	}
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	id := placed.Order.OrderID
 	r.pickups[id], r.drops[id], r.ready[id] = rest.Location, o.Dropoff, placed.Order.ReadyAt
-	r.mu.Unlock()
-	r.dispatched(at, data)
+	r.orders = append(r.orders, id)
 }
 
 func (r *run) count(status int) {
@@ -207,18 +166,55 @@ func (r *run) count(status int) {
 	r.counts[status]++
 }
 
-func (r *run) courierReport(j job, at int64) {
-	c := r.day.Reset.Couriers[j.courier]
-	body := fmt.Sprintf(`{"event":%q,"order_id":%q,"at":%d}`, j.event, j.order, at)
-	status, data, ok := r.c.do(request{"report", "POST", "/couriers/" + c.ID + "/reports", c.Token, r.key(), body})
-	if !ok {
+// head sends a courier toward the first stop of a route it set off on at time at.
+func (r *run) head(ci int, route []engine.StopView, at int64) {
+	c := &r.couriers[ci]
+	if len(route) == 0 {
+		c.underway = false
 		return
 	}
-	r.count(status)
-	if status != 200 {
-		log.Fatalf("report %s: %d %s", body, status, data)
+	if c.underway && c.heading == route[0] {
+		return
 	}
-	r.dispatched(at, data)
+	next := route[0]
+	r.mu.Lock()
+	place, ready := r.drops[next.OrderID], int64(0)
+	if next.Action == engine.ActionPickup {
+		place, ready = r.pickups[next.OrderID], r.ready[next.OrderID]
+	}
+	r.mu.Unlock()
+	c.heading, c.underway = next, true
+	c.arrival = max(at+model.Travel(c.location, place), ready)
+}
+
+// drive makes one courier report every stop it reaches by the end of the window.
+func (r *run) drive(ci int, end int64) {
+	seed := r.day.Reset.Couriers[ci]
+	c := &r.couriers[ci]
+	for c.underway && c.arrival <= end {
+		event := engine.EventDelivered
+		if c.heading.Action == engine.ActionPickup {
+			event = engine.EventPickedUp
+		}
+		body := fmt.Sprintf(`{"event":%q,"order_id":%q,"at":%d}`, event, c.heading.OrderID, end)
+		status, data, ok := r.c.do(request{"report", "POST", "/couriers/" + seed.ID + "/reports", seed.Token, r.key(), body})
+		if !ok {
+			return
+		}
+		r.count(status)
+		if status != 200 {
+			log.Fatalf("report %s: %d %s", body, status, data)
+		}
+		var answer struct {
+			Courier engine.CourierView `json:"courier"`
+		}
+		if err := json.Unmarshal(data, &answer); err != nil {
+			log.Fatal(err)
+		}
+		c.location = answer.Courier.Location
+		c.underway = false
+		r.head(ci, answer.Courier.Route, end)
+	}
 }
 
 func (r *run) tick(at int64) {
@@ -230,22 +226,67 @@ func (r *run) tick(at int64) {
 	if status != 200 {
 		log.Fatalf("tick %d: %d %s", at, status, data)
 	}
-	r.dispatched(at, data)
 }
 
-func (r *run) read(rng int) {
-	switch rng % 5 {
+// read sends one of the reads, some of them of the past, which must not lie after
+// the accepted time.
+func (r *run) read(n int, accepted int64) {
+	asOf := ""
+	if accepted > 0 {
+		asOf = "?as_of=" + strconv.FormatInt(int64(n)*7919%(accepted+1), 10)
+	}
+	get := func(kind, path, token string) {
+		r.c.do(request{kind: kind, method: "GET", path: path, token: token})
+	}
+	switch n % 9 {
 	case 0:
-		r.c.do(request{kind: "summary", method: "GET", path: "/summary", token: "ops"})
+		get("summary", "/summary", "ops")
 	case 1:
-		r.c.do(request{kind: "list", method: "GET", path: "/orders?limit=200", token: "ops"})
+		get("summary-past", "/summary"+asOf, "ops")
 	case 2:
-		r.c.do(request{kind: "list", method: "GET", path: "/orders?status=delivered&limit=200", token: "ops"})
+		get("list", "/orders?limit=200", "ops")
 	case 3:
-		r.c.do(request{kind: "ledger", method: "GET", path: "/ledger?limit=200", token: "ops"})
+		get("list", "/orders?status=delivered&limit=200", "ops")
+	case 4:
+		get("ledger", "/ledger?limit=200", "ops")
+	case 5:
+		c := r.day.Reset.Couriers[n%len(r.day.Reset.Couriers)]
+		get("courier", "/couriers/"+c.ID, c.Token)
+	case 6, 7:
+		get("couriers", "/couriers", "ops")
 	default:
-		c := r.day.Reset.Couriers[rng%len(r.day.Reset.Couriers)]
-		r.c.do(request{kind: "courier", method: "GET", path: "/couriers/" + c.ID, token: c.Token})
+		r.mu.Lock()
+		var id string
+		if len(r.orders) > 0 {
+			id = r.orders[n%len(r.orders)]
+		}
+		r.mu.Unlock()
+		if id != "" {
+			// An order placed after the time asked about is answered 404.
+			get("order-past", "/orders/"+id+asOf, "ops")
+		}
+	}
+}
+
+// follow brings the courier apps up to date with the routes the service holds,
+// which they set off on at time at.
+func (r *run) follow(at int64) {
+	status, data, ok := r.c.do(request{kind: "couriers", method: "GET", path: "/couriers", token: "ops"})
+	if !ok {
+		return
+	}
+	var list struct {
+		Couriers []engine.CourierView `json:"couriers"`
+	}
+	if status != 200 || json.Unmarshal(data, &list) != nil {
+		log.Fatalf("couriers: %d %.200s", status, data)
+	}
+	index := map[string]int{}
+	for i, c := range r.day.Reset.Couriers {
+		index[c.ID] = i
+	}
+	for _, c := range list.Couriers {
+		r.head(index[c.CourierID], c.Route, at)
 	}
 }
 
@@ -254,6 +295,7 @@ func (r *run) read(rng int) {
 func (r *run) play(window int64, reads int, burst bool) {
 	next := 0
 	for at := window; !r.c.down.Load(); at += window {
+		r.follow(at - window)
 		var wg sync.WaitGroup
 		spawn := func(f func()) {
 			wg.Add(1)
@@ -267,36 +309,21 @@ func (r *run) play(window int64, reads int, burst bool) {
 			next++
 			spawn(func() { r.place(i, at) })
 		}
-		r.mu.Lock()
-		r.resolve()
-		perCourier := map[int][]job{}
-		var later []job
-		for _, j := range r.due {
-			if j.event != "" && j.at <= at {
-				perCourier[j.courier] = append(perCourier[j.courier], j)
-			} else {
-				later = append(later, j)
+		busy := 0
+		for ci := range r.couriers {
+			if r.couriers[ci].underway {
+				busy++
+				spawn(func() { r.drive(ci, at) })
 			}
-		}
-		r.due = later
-		pending := len(later)
-		r.mu.Unlock()
-		for _, jobs := range perCourier {
-			spawn(func() {
-				// A courier reports its events one after the other.
-				for _, j := range jobs {
-					r.courierReport(j, at)
-				}
-			})
 		}
 		spawn(func() { r.tick(at) })
 		for range reads {
 			n := rand.IntN(1 << 20)
-			spawn(func() { r.read(n) })
+			spawn(func() { r.read(n, at-window) })
 		}
 		wg.Wait()
 		burst = false
-		if next == len(r.day.Orders) && pending == 0 && len(perCourier) == 0 {
+		if next == len(r.day.Orders) && busy == 0 && at > r.day.Orders[len(r.day.Orders)-1].At+7200 {
 			return
 		}
 	}
@@ -411,14 +438,15 @@ func (r *run) timed(kind, method, path, body string) []byte {
 }
 
 func resetBody(d engine.ResetBody) string {
-	type courier struct {
+	type seed struct {
 		ID       string         `json:"courier_id"`
 		Location model.Location `json:"location"`
 		Token    string         `json:"token"`
+		Capacity int            `json:"capacity,omitempty"`
 	}
-	var couriers []courier
+	var couriers []seed
 	for _, c := range d.Couriers {
-		couriers = append(couriers, courier{c.ID, c.Location, c.Token})
+		couriers = append(couriers, seed{c.ID, c.Location, c.Token, c.Capacity})
 	}
 	data, err := json.Marshal(map[string]any{
 		"restaurants": d.Restaurants, "couriers": couriers, "customers": d.Customers, "ops_token": d.OpsToken,
@@ -434,9 +462,10 @@ func main() {
 	name := flag.String("scenario", "full-local", "scenario name")
 	seed := flag.Uint64("seed", 1, "scenario seed")
 	inFlight := flag.Int("inflight", 50, "requests in flight")
-	window := flag.Int64("window", 600, "virtual seconds sent together")
+	window := flag.Int64("window", 120, "virtual seconds sent together")
 	reads := flag.Int("reads", 60, "reads sent with every window")
 	burst := flag.Bool("burst", false, "place every order in the first window")
+	capacity := flag.Int("capacity", 0, "capacity of every courier, 0 to keep the scenario mix")
 	crash := flag.Bool("crash", false, "wait for the service to be killed and verify it afterwards")
 	flag.Parse()
 
@@ -456,12 +485,14 @@ func main() {
 		times: map[string][]time.Duration{},
 	}
 	r := &run{
-		c: c, day: scenario.Generate(*seed), index: map[string]int{}, counts: map[int]int{},
+		c: c, day: scenario.Generate(*seed), counts: map[int]int{},
 		drops: map[string]model.Location{}, pickups: map[string]model.Location{}, ready: map[string]int64{},
 	}
-	for i, courier := range r.day.Reset.Couriers {
-		r.index[courier.ID] = i
-		r.location = append(r.location, courier.Location)
+	for i := range r.day.Reset.Couriers {
+		if *capacity > 0 {
+			r.day.Reset.Couriers[i].Capacity = *capacity
+		}
+		r.couriers = append(r.couriers, courier{location: r.day.Reset.Couriers[i].Location})
 	}
 	r.timed("reset", "POST", "/_test/reset", resetBody(r.day.Reset))
 	start := time.Now()
