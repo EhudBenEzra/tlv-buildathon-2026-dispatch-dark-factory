@@ -24,6 +24,7 @@
 package planner
 
 import (
+	"math"
 	"slices"
 
 	"dispatch/internal/model"
@@ -50,8 +51,7 @@ type Params struct {
 	EndWeight  float64 // cost of ending far from restaurants, relative to driving
 	EndNearest int     // restaurants considered "near" a place
 
-	Lead       int64 // seconds a courier leaves ahead of the last on-time moment
-	LazyAlways bool  // hold idle couriers back even while there is no pressure
+	Lead int64 // seconds a courier leaves ahead of the last on-time moment
 
 	// Work limits of one call, in stops evaluated while re-planning.
 	TickWork  int
@@ -71,20 +71,20 @@ func Default() Params {
 		MinWindow:    600,
 		MinSamples:   4,
 		Capacity:     1.0,
-		BusyFloor:    0.5,
-		BusyFull:     0.9,
+		BusyFloor:    0.7,
+		BusyFull:     1.0,
 		LoadPerSeat:  0.5,
-		Alpha:        0.85,
-		BaseRate:     0,
-		MinGain:      0.5,
-		WaitWeight:   0.5,
-		EndWeight:    0.8,
-		EndNearest:   8,
-		Lead:         120,
+		Alpha:        0.8,
+		BaseRate:     0.05,
+		MinGain:      0.45,
+		WaitWeight:   1.2,
+		EndWeight:    1.0,
+		EndNearest:   12,
+		Lead:         400,
 		TickWork:     600_000,
-		EventWork:    40_000,
+		EventWork:    20_000,
 		InitDeadhead: 1200,
-		InitSharing:  0.8,
+		InitSharing:  0.5,
 	}
 }
 
@@ -99,16 +99,18 @@ type Planner struct {
 	w        *model.World
 	now      int64
 	rate     float64 // price of a courier second
+	pressure float64 // the part of it that demand causes
 	couriers []courierPlan
-	reach    map[model.Location]float64
-	work     int // re-planning work left in this call
+	reach    []float32 // remoteness by place, -1 where not yet worked out
+	surveyed uint64    // fingerprint of the restaurants reach was computed for
+	work     int       // re-planning work left in this call
 	prefix   []walk
 	trial    []model.Stop
 	samples  []rated
 }
 
 // New builds a planner.
-func New(p Params) *Planner { return &Planner{p: p, reach: map[model.Location]float64{}} }
+func New(p Params) *Planner { return &Planner{p: p} }
 
 // courierPlan is one courier during a call.
 type courierPlan struct {
@@ -168,6 +170,10 @@ func (c *courierPlan) start() walk { return walk{t: c.at, pos: c.from, load: c.h
 
 // finish turns the end of a walk into the score and cost of the plan walked.
 func (p *Planner) finish(w *walk) (score, cost float64) {
+	if p.rate == 0 {
+		// Time is free, so where the courier ends up does not matter.
+		return w.value, w.cost
+	}
 	cost = w.cost + p.p.EndWeight*p.remoteness(w.pos)
 	return w.value - p.rate*cost, cost
 }
@@ -188,14 +194,34 @@ func (p *Planner) rescore(c *courierPlan) {
 	c.score, c.value, c.cost, _ = p.evaluate(c, c.seq)
 }
 
+const mapSide = model.MapMax + 1
+
+// surveyMap forgets what is known about places if the restaurants have changed.
+func (p *Planner) surveyMap() {
+	// FNV-1a over the restaurant locations, which is all that remoteness reads.
+	sum := uint64(14695981039346656037)
+	for i := range p.w.Restaurants {
+		l := p.w.Restaurants[i].Location
+		sum = (sum ^ uint64(l.X*mapSide+l.Y)) * 1099511628211
+	}
+	if p.reach != nil && sum == p.surveyed {
+		return
+	}
+	if p.reach == nil {
+		p.reach = make([]float32, mapSide*mapSide)
+	}
+	for i := range p.reach {
+		p.reach[i] = -1
+	}
+	p.surveyed = sum
+}
+
 // remoteness is the mean travel time from a place to the restaurants nearest it,
 // an estimate of the empty drive to the next order.
 func (p *Planner) remoteness(l model.Location) float64 {
-	if p.p.EndWeight == 0 {
-		return 0
-	}
-	if v, ok := p.reach[l]; ok {
-		return v
+	slot := l.X*mapSide + l.Y
+	if v := p.reach[slot]; v >= 0 {
+		return float64(v)
 	}
 	var nearest [16]int64
 	k := min(p.p.EndNearest, len(nearest), len(p.w.Restaurants))
@@ -219,12 +245,12 @@ func (p *Planner) remoteness(l model.Location) float64 {
 	for _, d := range nearest[:n] {
 		sum += d
 	}
-	v := 0.0
+	var v float32
 	if n > 0 {
-		v = float64(sum) / float64(n)
+		v = float32(sum) / float32(n)
 	}
-	p.reach[l] = v
-	return v
+	p.reach[slot] = v
+	return float64(v)
 }
 
 // placement is where an undispatched order would go in a courier's plan, and what
@@ -332,7 +358,7 @@ func without(seq []model.Stop, oi int) []model.Stop {
 // route's order, and orders it could no longer deliver are left out.
 func (p *Planner) load(w *model.World, now int64, reporter int) {
 	p.w, p.now = w, now
-	clear(p.reach)
+	p.surveyMap()
 	for len(w.Plan.Queues) < len(w.Couriers) {
 		w.Plan.Queues = append(w.Plan.Queues, nil)
 	}
@@ -363,7 +389,8 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 	scarcity := min(max((share-p.p.BusyFloor)/(p.p.BusyFull-p.p.BusyFloor), 0), 1)
 	// Demand statistics lag: while couriers stand free their time has little
 	// other use.
-	p.rate = float64(w.Plan.Stats.Pressure)*millionth*scarcity + p.p.BaseRate
+	p.pressure = float64(w.Plan.Stats.Pressure) * millionth * scarcity
+	p.rate = p.pressure + p.p.BaseRate
 	for i := range p.couriers {
 		p.rescore(&p.couriers[i])
 	}
@@ -465,11 +492,17 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 	stats.Pressure = int64(p.marketPrice(w, now) / millionth)
 
 	p.load(w, now, model.NoIndex)
-	best, ok := p.bestPlacement(idx, 0)
+	// The order goes to the place that scores best. Whether it is worth taking
+	// depends on what it earns there and, while courier time is scarce, on the
+	// time it takes from other work.
+	best, ok := p.bestPlacement(idx, math.Inf(-1))
 	if !ok || best.gained < p.p.MinGain*float64(o.Price) {
 		return false
 	}
 	added := best.cost - p.couriers[best.courier].cost
+	if best.gained <= p.pressure*added {
+		return false
+	}
 	sharing := min(max(added/float64(max(work, 1)), 0.05), 2)
 	stats.Sharing = (stats.Sharing*31 + int64(sharing/millionth)) / 32
 	p.insert(idx, best)

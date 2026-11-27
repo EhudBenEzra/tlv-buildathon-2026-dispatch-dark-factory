@@ -230,7 +230,7 @@ func (p *Planner) depart(reporter int) model.Decision {
 		}
 		// A courier holding nothing can wait where it is. While courier time is
 		// scarce it does so until it must leave, keeping the choice open.
-		if c.held == 0 && (p.rate > 0 || p.p.LazyAlways) &&
+		if c.held == 0 && p.pressure > 0 &&
 			p.now+p.p.Lead < o.ReadyAt-model.Travel(c.from, o.Pickup) {
 			continue
 		}
