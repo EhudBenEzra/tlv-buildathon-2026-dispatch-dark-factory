@@ -44,7 +44,7 @@ func TestDegenerateDaysStayFast(t *testing.T) {
 				body.Restaurants = append(body.Restaurants, model.Restaurant{ID: strconv.Itoa(i), Location: at(i), PrepSeconds: tc.prep})
 			}
 			for i := range 200 {
-				body.Couriers = append(body.Couriers, engine.CourierSeed{ID: fmt.Sprintf("c%03d", i), Token: fmt.Sprintf("t%03d", i), Location: at(i * 3)})
+				body.Couriers = append(body.Couriers, engine.CourierSeed{ID: fmt.Sprintf("c%03d", i), Token: fmt.Sprintf("t%03d", i), Location: at(i * 3), Capacity: 1 + i%4})
 			}
 			if r := e.Reset(body); r.Status != 204 {
 				t.Fatalf("reset: %s", r.Body)

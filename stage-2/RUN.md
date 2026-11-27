@@ -89,10 +89,10 @@ orders will earn minus the price of the courier time it uses.
 - A new order's two stops go where a plan's score rises most. It is refused if even there it
   adds less than 45% of its price, or, while courier time is scarce, does not pay for the
   time it takes.
-- The price of courier time is zero while demand fits the fleet. Under load it is the
-  earnings per second of the last recent order that still fits when the best paying work is
-  taken first, allowing for the time orders save by sharing trips, and scaled down while many
-  couriers have room.
+- While demand fits the fleet courier time has only a token price, which chooses between
+  places that earn the same. Under load its price is the earnings per second of the last
+  recent order that still fits when the best paying work is taken first, allowing for the
+  time orders save by sharing trips, and scaled down while many couriers have room.
 - Undispatched orders move between plans, and a courier's stops are re-sequenced, when that
   raises the total.
 - An order is dispatched when its courier is about to leave for its pickup. Under load an

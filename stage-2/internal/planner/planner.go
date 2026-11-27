@@ -13,10 +13,11 @@
 //     it, so it can still move to a better place until then.
 //
 // The price of courier time follows demand. While the couriers can serve what is
-// being asked of them it is zero and every deliverable order is taken. When
-// demand exceeds capacity it rises to the earnings per second of the least
-// valuable work that still fits, counting how much of its own time an order really
-// adds once orders share trips.
+// being asked of them only a token base price applies, which chooses between
+// places that earn the same. When demand exceeds capacity the price rises to the
+// earnings per second of the least valuable work that still fits, counting how
+// much of its own time an order really adds once orders share trips; only this
+// part of it can make an order not worth taking.
 //
 // All decisions are deterministic functions of the world, so a restarted or
 // imported service behaves like the original. Work per call is limited by

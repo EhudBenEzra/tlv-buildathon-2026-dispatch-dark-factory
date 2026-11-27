@@ -15,7 +15,7 @@ func ours() model.Policy { return planner.New(planner.Default()) }
 
 // TestRulesAndBaseline plays small days of unlike shapes. Run checks the dispatch
 // rules after every response; over the days of each shape the planner must also
-// not end behind the starting policy of section 12. Single days of very small
+// not end behind the starting policy of the specification. Single days of very small
 // fleets are noisy, so the comparison needs a handful of them.
 func TestRulesAndBaseline(t *testing.T) {
 	var scenarios []sim.Scenario

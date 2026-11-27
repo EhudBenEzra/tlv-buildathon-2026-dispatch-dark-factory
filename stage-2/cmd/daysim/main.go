@@ -1,6 +1,6 @@
-// Command daysim plays generated days under the section 12 baseline and under the
-// planner and prints the comparison. Every response is checked against the
-// dispatch rules.
+// Command daysim plays generated days under the starting policy of the
+// specification and under the planner, and prints the comparison. Every response
+// is checked against the dispatch, route and payment rules.
 //
 //	go run ./cmd/daysim -seeds 5
 //	go run ./cmd/daysim -seeds 3 -only full -set Alpha=1.2,Lead=60
