@@ -89,7 +89,7 @@
       if (error instanceof TokenRejected) {
         token = null;
         clearDay();
-        ui.welcome.hidden = true;
+        ui.welcome.hidden = false;
         ui.failure.hidden = true;
         ui.tokenError.hidden = false;
       } else {
@@ -101,6 +101,8 @@
   function setLoading(value) {
     loading = value;
     ui.progress.hidden = !value;
+    // With no day on the page yet, the wait takes the middle of it.
+    ui.progress.classList.toggle('alone', !shown);
     document.body.classList.toggle('is-loading', value);
     ui.day.setAttribute('aria-busy', String(value));
     if (!value) ui.orders.classList.remove('is-pending');
@@ -155,14 +157,20 @@
     return days > 0 ? `day ${days + 1}, ${text}` : text;
   };
 
-  const shekels = (agorot) =>
-    '₪' + (agorot / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const shekels = (agorot) => (agorot < 0 ? '−₪' : '₪') +
+    (Math.abs(agorot) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  const elapsed = (seconds) => {
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor(seconds / 60) % 60;
+    return hours > 0 ? `${hours} h ${minutes} min into the day` : `${minutes} min into the day`;
+  };
 
   function renderSummary(summary) {
     for (const field of ['at', 'accepted', 'delivered', 'value']) {
       byTestId(`summary-${field}`).textContent = String(summary[field]);
     }
-    byId('note-at').textContent = `${clock(summary.at)} since the day started`;
+    byId('note-at').textContent = elapsed(summary.at);
     const open = summary.accepted - summary.delivered;
     byId('note-accepted').textContent = open === 1 ? '1 not yet delivered' : `${open} not yet delivered`;
     const share = summary.accepted ? Math.floor((100 * summary.delivered) / summary.accepted) : 0;
