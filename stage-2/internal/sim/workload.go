@@ -1,0 +1,154 @@
+package sim
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"slices"
+
+	"dispatch/internal/engine"
+	"dispatch/internal/model"
+)
+
+// Scenario describes a family of days.
+type Scenario struct {
+	Name        string
+	Restaurants int
+	Couriers    int
+	Orders      int
+	Day         int64 // seconds over which orders arrive
+	Area        int   // side of the square that restaurants and couriers occupy
+	Radius      int   // largest drop-off offset from the restaurant, 0 = anywhere in the area
+	Clusters    int   // restaurants gather around this many centres, 0 = uniform
+	Peaks       bool  // lunch and dinner rushes instead of a steady flow
+	SkewPrices  bool  // many cheap and a few expensive orders instead of uniform prices
+	PrepMin     int   // preparation times are drawn from [PrepMin, PrepMax);
+	PrepMax     int   // both zero means 300 to 1500 seconds
+}
+
+// Day is one generated day.
+type Day struct {
+	Reset  engine.ResetBody
+	Orders []OrderRequest // ascending by At
+}
+
+// OrderRequest is an order a customer will place.
+type OrderRequest struct {
+	At         int64
+	Restaurant int
+	Dropoff    model.Location
+	Price      int64
+}
+
+// Generate builds the day a scenario and seed describe.
+func (s Scenario) Generate(seed uint64) Day {
+	r := rand.New(rand.NewPCG(seed, 0x9e3779b97f4a7c15))
+	origin := (model.MapMax + 1 - s.Area) / 2
+	clamp := func(v int) int { return min(max(v, 0), model.MapMax) }
+	anywhere := func() model.Location {
+		return model.Location{X: origin + r.IntN(s.Area), Y: origin + r.IntN(s.Area)}
+	}
+	var centres []model.Location
+	for range s.Clusters {
+		centres = append(centres, anywhere())
+	}
+	clustered := func() model.Location {
+		if len(centres) == 0 {
+			return anywhere()
+		}
+		c := centres[r.IntN(len(centres))]
+		spread := float64(s.Area) / 14
+		return model.Location{
+			X: clamp(c.X + int(r.NormFloat64()*spread)),
+			Y: clamp(c.Y + int(r.NormFloat64()*spread)),
+		}
+	}
+
+	prepMin, prepMax := s.PrepMin, s.PrepMax
+	if prepMax == 0 {
+		prepMin, prepMax = 300, 1500
+	}
+
+	var d Day
+	d.Reset.OpsToken = "ops"
+	for i := range s.Restaurants {
+		d.Reset.Restaurants = append(d.Reset.Restaurants, model.Restaurant{
+			ID: fmt.Sprintf("r%03d", i), Location: clustered(), PrepSeconds: int64(prepMin + r.IntN(prepMax-prepMin)),
+		})
+	}
+	for i := range s.Couriers {
+		d.Reset.Couriers = append(d.Reset.Couriers, engine.CourierSeed{
+			ID: fmt.Sprintf("c%03d", i), Location: clustered(), Token: fmt.Sprintf("tc%03d", i),
+		})
+	}
+	d.Reset.Customers = []model.Customer{{ID: "u1", Token: "tu1"}}
+
+	at := func() int64 {
+		if !s.Peaks || r.Float64() < 0.4 {
+			return int64(r.Float64() * float64(s.Day))
+		}
+		centre := 0.3
+		if r.Float64() < 0.5 {
+			centre = 0.75
+		}
+		t := (centre + r.NormFloat64()*0.06) * float64(s.Day)
+		return int64(min(max(t, 0), float64(s.Day-1)))
+	}
+	for range s.Orders {
+		ri := r.IntN(s.Restaurants)
+		rl := d.Reset.Restaurants[ri].Location
+		drop := anywhere()
+		if s.Radius > 0 {
+			dx := r.IntN(2*s.Radius+1) - s.Radius
+			dy := r.IntN(2*s.Radius+1) - s.Radius
+			drop = model.Location{X: clamp(rl.X + dx), Y: clamp(rl.Y + dy)}
+		}
+		price := int64(model.MinPrice + r.IntN(14000))
+		if s.SkewPrices {
+			price = int64(math.Exp(8.4 + r.NormFloat64()*0.8))
+			price = min(max(price, model.MinPrice), model.MaxPrice)
+		}
+		d.Orders = append(d.Orders, OrderRequest{At: at(), Restaurant: ri, Dropoff: drop, Price: price})
+	}
+	slices.SortStableFunc(d.Orders, func(a, b OrderRequest) int { return int(a.At - b.At) })
+	return d
+}
+
+// Scenarios is the standard set the comparison runs: small and large days, few and
+// many couriers, short and long trips, steady and peaked demand.
+func Scenarios() []Scenario {
+	const day = 12 * 3600
+	return []Scenario{
+		{Name: "tiny-3c", Restaurants: 5, Couriers: 3, Orders: 60, Day: 4 * 3600, Area: 60, Radius: 20},
+		{Name: "few-couriers-heavy", Restaurants: 40, Couriers: 8, Orders: 600, Day: day, Area: 80, Radius: 25},
+		{Name: "small-balanced", Restaurants: 30, Couriers: 20, Orders: 400, Day: day, Area: 80, Radius: 30},
+		{Name: "many-couriers-light", Restaurants: 100, Couriers: 150, Orders: 1000, Day: day, Area: 150, Radius: 30},
+		{Name: "light-wide-map", Restaurants: 150, Couriers: 200, Orders: 800, Day: day, Area: 400, Radius: 0},
+		{Name: "mid-local", Restaurants: 120, Couriers: 60, Orders: 1800, Day: day, Area: 150, Radius: 30},
+		{Name: "mid-clustered-peaks", Restaurants: 150, Couriers: 80, Orders: 2500, Day: day, Area: 250, Radius: 30, Clusters: 6, Peaks: true},
+		{Name: "full-local", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 150, Radius: 30},
+		{Name: "full-wide-local", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 400, Radius: 40, Peaks: true},
+		{Name: "full-uniform", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 400, Radius: 0},
+		{Name: "full-downtown", Restaurants: 300, Couriers: 120, Orders: 5000, Day: day, Area: 50, Radius: 15, Peaks: true},
+		{Name: "overload-uniform", Restaurants: 100, Couriers: 40, Orders: 3000, Day: day, Area: 150, Radius: 0},
+		{Name: "skewed-prices", Restaurants: 100, Couriers: 40, Orders: 2000, Day: day, Area: 120, Radius: 35, SkewPrices: true, Peaks: true},
+		{Name: "short-day-burst", Restaurants: 60, Couriers: 50, Orders: 1500, Day: 3 * 3600, Area: 100, Radius: 30},
+	}
+}
+
+// Holdout is a set of unlike days that played no part in tuning the planner.
+func Holdout() []Scenario {
+	const day = 10 * 3600
+	return []Scenario{
+		{Name: "one-courier", Restaurants: 3, Couriers: 1, Orders: 80, Day: day, Area: 40, Radius: 15},
+		{Name: "five-couriers-wide", Restaurants: 20, Couriers: 5, Orders: 300, Day: day, Area: 400, Radius: 40},
+		{Name: "instant-prep", Restaurants: 50, Couriers: 30, Orders: 1200, Day: day, Area: 100, Radius: 30, PrepMin: 0, PrepMax: 60},
+		{Name: "slow-prep", Restaurants: 50, Couriers: 30, Orders: 1200, Day: day, Area: 100, Radius: 30, PrepMin: 1800, PrepMax: 3600},
+		{Name: "short-hops", Restaurants: 80, Couriers: 15, Orders: 3000, Day: day, Area: 40, Radius: 4},
+		{Name: "one-restaurant", Restaurants: 1, Couriers: 25, Orders: 900, Day: day, Area: 100, Radius: 40},
+		{Name: "large-skewed-wide", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 300, Radius: 60, SkewPrices: true, Peaks: true},
+		{Name: "few-restaurants-clusters", Restaurants: 12, Couriers: 40, Orders: 1500, Day: day, Area: 300, Radius: 50, Clusters: 3},
+		{Name: "burst-hour", Restaurants: 100, Couriers: 100, Orders: 2000, Day: 3600, Area: 120, Radius: 30},
+		{Name: "sparse-trickle", Restaurants: 40, Couriers: 10, Orders: 60, Day: day, Area: 250, Radius: 40},
+	}
+}

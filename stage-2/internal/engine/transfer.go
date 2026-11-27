@@ -1,0 +1,224 @@
+package engine
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"slices"
+	"sort"
+	"strconv"
+
+	"dispatch/internal/model"
+)
+
+// CourierSeed is a courier in the body of a reset.
+type CourierSeed struct {
+	ID       string
+	Location model.Location
+	Token    string
+}
+
+// ResetBody is the body of POST /_test/reset after type validation.
+type ResetBody struct {
+	Restaurants []model.Restaurant
+	Couriers    []CourierSeed
+	Customers   []model.Customer
+	OpsToken    string
+}
+
+// Reset replaces all state.
+func (e *Engine) Reset(body ResetBody) Response {
+	snap, fail := resetSnapshot(body)
+	if fail != nil {
+		return ErrorResponse(fail)
+	}
+	return e.replace(snap)
+}
+
+func resetSnapshot(body ResetBody) (*snapshot, *Error) {
+	tokens := map[string]bool{}
+	claim := func(token string) bool {
+		if token == "" || tokens[token] {
+			return false
+		}
+		tokens[token] = true
+		return true
+	}
+	unique := func() func(string) bool {
+		seen := map[string]bool{}
+		return func(id string) bool {
+			if id == "" || seen[id] {
+				return false
+			}
+			seen[id] = true
+			return true
+		}
+	}
+	badID := Invalid("ids must be unique non-empty strings")
+	badToken := Invalid("tokens must be unique non-empty strings")
+
+	snap := &snapshot{
+		Restaurants: slices.Clone(body.Restaurants),
+		Customers:   slices.Clone(body.Customers),
+		OpsToken:    body.OpsToken,
+	}
+	if !claim(body.OpsToken) {
+		return nil, badToken
+	}
+	restaurantID, courierID, customerID := unique(), unique(), unique()
+	for _, r := range body.Restaurants {
+		if !restaurantID(r.ID) {
+			return nil, badID
+		}
+		if !validLocation(r.Location) || r.PrepSeconds < 0 || r.PrepSeconds > model.MaxTime {
+			return nil, Invalid("restaurant out of range")
+		}
+	}
+	for _, c := range body.Couriers {
+		if !courierID(c.ID) {
+			return nil, badID
+		}
+		if !claim(c.Token) {
+			return nil, badToken
+		}
+		if !validLocation(c.Location) {
+			return nil, Invalid("courier location out of range")
+		}
+		snap.Couriers = append(snap.Couriers, model.Courier{
+			ID: c.ID, Token: c.Token, Status: model.Idle, Location: c.Location, Order: model.NoIndex,
+		})
+	}
+	for _, c := range body.Customers {
+		if !customerID(c.ID) {
+			return nil, badID
+		}
+		if !claim(c.Token) {
+			return nil, badToken
+		}
+	}
+	sort.Slice(snap.Couriers, func(i, j int) bool { return snap.Couriers[i].ID < snap.Couriers[j].ID })
+	return snap, nil
+}
+
+// replace durably installs a snapshot as the whole state.
+func (e *Engine) replace(snap *snapshot) Response {
+	var frame []byte
+	if e.journal != nil {
+		var err error
+		if frame, err = encodeFrame(frameSnapshot, snap); err != nil {
+			return internalError("encode state", err)
+		}
+	}
+	st, err := buildState(snap)
+	if err != nil {
+		return ErrorResponse(Invalid("inconsistent state: " + err.Error()))
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.journal != nil {
+		if err := e.journal.Replace(frame); err != nil {
+			return internalError("store state", err)
+		}
+	}
+	e.install(st)
+	return Response{Status: http.StatusNoContent}
+}
+
+func internalError(what string, err error) Response {
+	log.Printf("engine: %s: %v", what, err)
+	return ErrorResponse(&Error{http.StatusInternalServerError, "internal_error", "the request could not be completed"})
+}
+
+const (
+	exportFormat  = "dispatch.state"
+	exportVersion = 2
+	maxStateBytes = 1 << 30
+)
+
+// exportDocument wraps the state. The state travels as one opaque string, so that
+// a client that re-serialises the JSON cannot alter it, and carries a digest so
+// that a document this service did not produce is recognised.
+type exportDocument struct {
+	Format  string `json:"format"`
+	Version int    `json:"version"`
+	SHA256  string `json:"sha256"`
+	State   string `json:"state"`
+}
+
+func digest(data string) string {
+	sum := sha256.Sum256([]byte(exportFormat + "\n" + data))
+	return hex.EncodeToString(sum[:])
+}
+
+// Export handles GET /_test/export.
+func (e *Engine) Export() Response {
+	// Only the copy needs the lock; encoding happens outside it.
+	snap, seq := func() (*snapshot, uint64) {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		return e.st.snapshot(), e.seq()
+	}()
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err == nil {
+		err = json.NewEncoder(zw).Encode(snap)
+	}
+	if err == nil {
+		err = zw.Close()
+	}
+	if err != nil {
+		return internalError("encode export", err)
+	}
+	data := base64.StdEncoding.EncodeToString(buf.Bytes())
+	resp := jsonResponse(http.StatusOK, exportDocument{exportFormat, exportVersion, digest(data), data})
+	e.wait(seq)
+	return resp
+}
+
+// Import handles POST /_test/import. fields is the parsed top level object of the
+// document.
+func (e *Engine) Import(fields map[string]any) Response {
+	snap, err := decodeExport(fields)
+	if err != nil {
+		return ErrorResponse(Invalid("not a document produced by this service: " + err.Error()))
+	}
+	return e.replace(snap)
+}
+
+func decodeExport(fields map[string]any) (*snapshot, error) {
+	format, _ := fields["format"].(string)
+	version, _ := fields["version"].(json.Number)
+	sum, _ := fields["sha256"].(string)
+	data, _ := fields["state"].(string)
+	if len(fields) != 4 || format != exportFormat || version.String() != strconv.Itoa(exportVersion) {
+		return nil, errors.New("unrecognised envelope")
+	}
+	if sum != digest(data) {
+		return nil, errors.New("digest mismatch")
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		return nil, errors.New("invalid encoding")
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, errors.New("invalid compression")
+	}
+	dec := json.NewDecoder(io.LimitReader(zr, maxStateBytes))
+	dec.DisallowUnknownFields()
+	var snap snapshot
+	if err := dec.Decode(&snap); err != nil {
+		return nil, errors.New("invalid state")
+	}
+	if _, err := io.Copy(io.Discard, zr); err != nil {
+		return nil, errors.New("corrupt compression")
+	}
+	return &snap, nil
+}
