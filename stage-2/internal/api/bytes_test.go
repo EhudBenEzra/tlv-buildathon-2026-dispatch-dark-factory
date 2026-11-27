@@ -100,12 +100,16 @@ func TestKeysOfAnyBytesSurviveRestartAndImport(t *testing.T) {
 // ids end up in the paths remembered with idempotent responses.
 func TestUnusualIdsAndTokensSurviveRestartAndImport(t *testing.T) {
 	s := newService(t)
-	const courier = "שליח/1 ?#% <&>\U0001F600"
+	const courier = "שליח/1 ?#% \u2028<&>\U0001F600"
 	const token = "töken-א\U0001F511"
-	s.reset(`{"restaurants":[{"restaurant_id":"\u0000😀","location":{"x":1,"y":1},"prep_seconds":0}],
-	 "couriers":[{"courier_id":"שליח/1 ?#% <&>😀","location":{"x":1,"y":1},"token":"töken-א🔑"}],
-	 "customers":[{"customer_id":"\u0007�","token":"tu"}],"ops_token":"o\\ud800"}`)
-	placed := s.do("POST", "/orders", "tu", "o", `{"restaurant_id":"\u0000😀","dropoff":{"x":2,"y":2},"price":5000,"at":0}`)
+	// The bodies spell the characters beyond the first plane as surrogate pairs.
+	smile, key := escaped(0xd83d, 0xde00), escaped(0xd83d, 0xdd11)
+	restaurant := escaped(0x0000) + smile
+	s.reset(`{"restaurants":[{"restaurant_id":"` + restaurant + `","location":{"x":1,"y":1},"prep_seconds":0}],
+	 "couriers":[{"courier_id":"שליח/1 ?#% ` + escaped(0x2028) + `<&>` + smile + `","location":{"x":1,"y":1},"token":"töken-א` + key + `"}],
+	 "customers":[{"customer_id":"` + escaped(0x0007, 0xfffd) + `","token":"tu"}],"ops_token":"o\\ud800"}`)
+	order := `{"restaurant_id":"` + restaurant + `","dropoff":{"x":2,"y":2},"price":5000,"at":0}`
+	placed := s.do("POST", "/orders", "tu", "o", order)
 	expect(t, placed, 201, "")
 	id := placed.body["order"].(map[string]any)["order_id"].(string)
 	path := "/couriers/" + url.PathEscape(courier)
@@ -126,7 +130,7 @@ func TestUnusualIdsAndTokensSurviveRestartAndImport(t *testing.T) {
 		if r := s.do("POST", path+"/reports", token, "p\xff", body); r.status != 200 || r.raw != first.raw {
 			t.Fatalf("%s: %d %s", when, r.status, r.raw)
 		}
-		if r := s.do("POST", "/orders", "tu", "o", `{"restaurant_id":"\u0000😀","dropoff":{"x":2,"y":2},"price":5000,"at":0}`); r.raw != placed.raw {
+		if r := s.do("POST", "/orders", "tu", "o", order); r.raw != placed.raw {
 			t.Fatalf("%s: %d %s", when, r.status, r.raw)
 		}
 		expect(t, s.get("/summary", `o\ud800`), 200, "")
@@ -154,11 +158,32 @@ func TestUnpairedSurrogatesAreMalformed(t *testing.T) {
 	report := func(id string) reply {
 		return s.post("/couriers/c1/reports", "tc1", `{"event":"delivered","order_id":"`+id+`","at":1}`)
 	}
-	for _, id := range []string{`\ud800`, `\udc00`, `\udc00\ud800`, `\ud800x`, `\ud800A`, `\ud800\n`, `x\uDBFF`, "\xff"} {
+	for _, id := range []string{
+		escaped(0xd800), escaped(0xdc00), escaped(0xdc00, 0xd800), escaped(0xd800) + "x",
+		escaped(0xd800, 0x0041), escaped(0xd800) + `\n`, "x" + escaped(0xdbff), "\xff",
+	} {
 		expect(t, report(id), 422, "validation_failed")
 	}
-	// Proper pairs, and a backslash followed by the letters of an escape.
-	for _, id := range []string{`😀`, `😀x`, `\\ud800`, `\\😀`, `A`} {
+	// Proper pairs, in either case of the digits, and a backslash followed by the
+	// letters of an escape.
+	for _, id := range []string{
+		escaped(0xd83d, 0xde00), `\` + "uD83D" + `\` + "uDE00x",
+		`\\` + "ud800", `\\` + escaped(0xd83d, 0xde00), escaped(0x0041),
+	} {
+		// The point of these cases is what the body spells with escapes.
+		if !strings.Contains(id, `\`) {
+			t.Fatalf("case %q holds no escape", id)
+		}
 		expect(t, report(id), 409, "wrong_order")
 	}
+}
+
+// escaped spells UTF-16 code units as JSON escapes. The source builds them so that
+// no tool can fold them into the characters they stand for.
+func escaped(units ...uint16) string {
+	var b strings.Builder
+	for _, u := range units {
+		fmt.Fprintf(&b, "%cu%04x", '\\', u)
+	}
+	return b.String()
 }

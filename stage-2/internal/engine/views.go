@@ -19,6 +19,24 @@ type OrderView struct {
 	DeliveredAt  *int64            `json:"delivered_at"`
 }
 
+// Stop actions of a route.
+const (
+	ActionPickup  = "pickup"
+	ActionDropoff = "dropoff"
+)
+
+// StopView is one stop of a route.
+type StopView struct {
+	OrderID string `json:"order_id"`
+	Action  string `json:"action"`
+}
+
+// RouteView is one entry of a routes array.
+type RouteView struct {
+	CourierID string     `json:"courier_id"`
+	Stops     []StopView `json:"stops"`
+}
+
 // CourierView is the courier object of the API.
 type CourierView struct {
 	CourierID      string              `json:"courier_id"`
@@ -26,6 +44,9 @@ type CourierView struct {
 	Location       model.Location      `json:"location"`
 	OrderID        *string             `json:"order_id"`
 	DeliveredCount int                 `json:"delivered_count"`
+	Capacity       int                 `json:"capacity"`
+	OrderIDs       []string            `json:"order_ids"`
+	Route          []StopView          `json:"route"`
 }
 
 // DispatchView is one entry of a dispatches array.
@@ -34,16 +55,19 @@ type DispatchView struct {
 	OrderID   string `json:"order_id"`
 }
 
-func optionalTime(t int64) *int64 {
-	if t == model.NoTime {
+// happened renders a time of an order's history as seen at time asOf: null if
+// the event has not occurred, or only occurred later.
+func happened(t, asOf int64) *int64 {
+	if t == model.NoTime || t > asOf {
 		return nil
 	}
 	return &t
 }
 
-// orderView renders an order. It copies every value, so the result stays valid
-// after the lock is released.
-func (st *state) orderView(i int) OrderView {
+// orderView renders an order as it stood at time asOf, which must not be before
+// it was placed. It copies every value, so the result stays valid after the lock
+// is released.
+func (st *state) orderView(i int, asOf int64) OrderView {
 	o := &st.world.Orders[i]
 	v := OrderView{
 		OrderID:      o.ID,
@@ -51,31 +75,56 @@ func (st *state) orderView(i int) OrderView {
 		RestaurantID: o.RestaurantID,
 		Dropoff:      o.Dropoff,
 		Price:        o.Price,
-		Status:       o.Status,
+		Status:       model.Placed,
 		PlacedAt:     o.PlacedAt,
 		ReadyAt:      o.ReadyAt,
 		PromisedBy:   o.PromisedBy,
-		DispatchedAt: optionalTime(o.DispatchedAt),
-		PickedUpAt:   optionalTime(o.PickedUpAt),
-		DeliveredAt:  optionalTime(o.DeliveredAt),
+		DispatchedAt: happened(o.DispatchedAt, asOf),
+		PickedUpAt:   happened(o.PickedUpAt, asOf),
+		DeliveredAt:  happened(o.DeliveredAt, asOf),
 	}
-	if o.Courier != model.NoIndex {
+	if v.DispatchedAt != nil {
+		v.Status = model.Dispatched
 		id := st.world.Couriers[o.Courier].ID
 		v.CourierID = &id
 	}
+	if v.PickedUpAt != nil {
+		v.Status = model.PickedUp
+	}
+	if v.DeliveredAt != nil {
+		v.Status = model.Delivered
+	}
 	return v
+}
+
+func (st *state) stopViews(route []model.Stop) []StopView {
+	out := make([]StopView, len(route))
+	for i, s := range route {
+		action := ActionDropoff
+		if s.Pickup {
+			action = ActionPickup
+		}
+		out[i] = StopView{st.world.Orders[s.Order].ID, action}
+	}
+	return out
 }
 
 func (st *state) courierView(i int) CourierView {
 	c := &st.world.Couriers[i]
 	v := CourierView{
 		CourierID:      c.ID,
-		Status:         c.Status,
+		Status:         c.Status(),
 		Location:       c.Location,
 		DeliveredCount: c.DeliveredCount,
+		Capacity:       c.Capacity,
+		OrderIDs:       make([]string, 0, len(c.Held)),
+		Route:          st.stopViews(c.Route),
 	}
-	if c.Order != model.NoIndex {
-		id := st.world.Orders[c.Order].ID
+	for _, oi := range c.Held {
+		v.OrderIDs = append(v.OrderIDs, st.world.Orders[oi].ID)
+	}
+	if len(c.Route) > 0 {
+		id := st.world.Orders[c.Route[0].Order].ID
 		v.OrderID = &id
 	}
 	return v

@@ -113,6 +113,12 @@ func (c *checker) fail(message string) {
 
 // object requires v to be an object with exactly the named fields.
 func (c *checker) object(v any, what string, fields ...string) map[string]any {
+	return c.objectWith(v, what, "", fields...)
+}
+
+// objectWith requires v to be an object with the named fields and no others,
+// except that it may also have the optional one.
+func (c *checker) objectWith(v any, what, optional string, fields ...string) map[string]any {
 	m, ok := v.(map[string]any)
 	if !ok {
 		c.fail(what + " must be an object")
@@ -123,7 +129,11 @@ func (c *checker) object(v any, what string, fields ...string) map[string]any {
 			c.fail("missing field " + f + " in " + what)
 		}
 	}
-	if len(m) > len(fields) {
+	allowed := len(fields)
+	if _, present := m[optional]; present && optional != "" {
+		allowed++
+	}
+	if len(m) > allowed {
 		c.fail("unknown field in " + what)
 	}
 	return m
@@ -220,12 +230,16 @@ func parseReset(data []byte) (body engine.ResetBody, fail *engine.Error) {
 			})
 		}
 		for _, item := range c.list(m["couriers"], "couriers") {
-			r := c.object(item, "courier", "courier_id", "location", "token")
-			body.Couriers = append(body.Couriers, engine.CourierSeed{
+			r := c.objectWith(item, "courier", "capacity", "courier_id", "location", "token")
+			seed := engine.CourierSeed{
 				ID:       c.text(r["courier_id"], "courier_id"),
 				Location: c.location(r["location"], "location"),
 				Token:    c.text(r["token"], "token"),
-			})
+			}
+			if v, present := r["capacity"]; present {
+				seed.Capacity = int(c.integer(v, "capacity", model.MinCapacity, model.MaxCapacity))
+			}
+			body.Couriers = append(body.Couriers, seed)
 		}
 		for _, item := range c.list(m["customers"], "customers") {
 			r := c.object(item, "customer", "customer_id", "token")

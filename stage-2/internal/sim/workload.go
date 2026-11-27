@@ -24,6 +24,7 @@ type Scenario struct {
 	SkewPrices  bool  // many cheap and a few expensive orders instead of uniform prices
 	PrepMin     int   // preparation times are drawn from [PrepMin, PrepMax);
 	PrepMax     int   // both zero means 300 to 1500 seconds
+	Seats       []int // courier capacities, drawn at random; empty means all 1
 }
 
 // Day is one generated day.
@@ -77,9 +78,11 @@ func (s Scenario) Generate(seed uint64) Day {
 		})
 	}
 	for i := range s.Couriers {
-		d.Reset.Couriers = append(d.Reset.Couriers, engine.CourierSeed{
-			ID: fmt.Sprintf("c%03d", i), Location: clustered(), Token: fmt.Sprintf("tc%03d", i),
-		})
+		courier := engine.CourierSeed{ID: fmt.Sprintf("c%03d", i), Location: clustered(), Token: fmt.Sprintf("tc%03d", i)}
+		if len(s.Seats) > 0 {
+			courier.Capacity = s.Seats[r.IntN(len(s.Seats))]
+		}
+		d.Reset.Couriers = append(d.Reset.Couriers, courier)
 	}
 	d.Reset.Customers = []model.Customer{{ID: "u1", Token: "tu1"}}
 
@@ -114,25 +117,38 @@ func (s Scenario) Generate(seed uint64) Day {
 	return d
 }
 
+// Capacity mixes of the scenarios.
+var (
+	one   []int // every courier takes one order
+	two   = []int{2}
+	three = []int{3}
+	four  = []int{4}
+	mixed = []int{1, 2, 3, 4}
+)
+
 // Scenarios is the standard set the comparison runs: small and large days, few and
-// many couriers, short and long trips, steady and peaked demand.
+// many couriers, short and long trips, steady and peaked demand, and capacities
+// from one order per courier to four.
 func Scenarios() []Scenario {
 	const day = 12 * 3600
 	return []Scenario{
-		{Name: "tiny-3c", Restaurants: 5, Couriers: 3, Orders: 60, Day: 4 * 3600, Area: 60, Radius: 20},
-		{Name: "few-couriers-heavy", Restaurants: 40, Couriers: 8, Orders: 600, Day: day, Area: 80, Radius: 25},
-		{Name: "small-balanced", Restaurants: 30, Couriers: 20, Orders: 400, Day: day, Area: 80, Radius: 30},
-		{Name: "many-couriers-light", Restaurants: 100, Couriers: 150, Orders: 1000, Day: day, Area: 150, Radius: 30},
-		{Name: "light-wide-map", Restaurants: 150, Couriers: 200, Orders: 800, Day: day, Area: 400, Radius: 0},
-		{Name: "mid-local", Restaurants: 120, Couriers: 60, Orders: 1800, Day: day, Area: 150, Radius: 30},
-		{Name: "mid-clustered-peaks", Restaurants: 150, Couriers: 80, Orders: 2500, Day: day, Area: 250, Radius: 30, Clusters: 6, Peaks: true},
-		{Name: "full-local", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 150, Radius: 30},
-		{Name: "full-wide-local", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 400, Radius: 40, Peaks: true},
-		{Name: "full-uniform", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 400, Radius: 0},
-		{Name: "full-downtown", Restaurants: 300, Couriers: 120, Orders: 5000, Day: day, Area: 50, Radius: 15, Peaks: true},
-		{Name: "overload-uniform", Restaurants: 100, Couriers: 40, Orders: 3000, Day: day, Area: 150, Radius: 0},
-		{Name: "skewed-prices", Restaurants: 100, Couriers: 40, Orders: 2000, Day: day, Area: 120, Radius: 35, SkewPrices: true, Peaks: true},
-		{Name: "short-day-burst", Restaurants: 60, Couriers: 50, Orders: 1500, Day: 3 * 3600, Area: 100, Radius: 30},
+		{Name: "tiny-3c", Restaurants: 5, Couriers: 3, Orders: 60, Day: 4 * 3600, Area: 60, Radius: 20, Seats: mixed},
+		{Name: "few-couriers-cap1", Restaurants: 40, Couriers: 8, Orders: 600, Day: day, Area: 80, Radius: 25, Seats: one},
+		{Name: "few-couriers-cap4", Restaurants: 40, Couriers: 8, Orders: 600, Day: day, Area: 80, Radius: 25, Seats: four},
+		{Name: "small-balanced", Restaurants: 30, Couriers: 20, Orders: 600, Day: day, Area: 80, Radius: 30, Seats: mixed},
+		{Name: "many-couriers-light", Restaurants: 100, Couriers: 150, Orders: 1000, Day: day, Area: 150, Radius: 30, Seats: two},
+		{Name: "light-wide-map", Restaurants: 150, Couriers: 200, Orders: 800, Day: day, Area: 400, Radius: 0, Seats: mixed},
+		{Name: "mid-local-cap1", Restaurants: 120, Couriers: 60, Orders: 1800, Day: day, Area: 150, Radius: 30, Seats: one},
+		{Name: "mid-local-cap3", Restaurants: 120, Couriers: 40, Orders: 2400, Day: day, Area: 150, Radius: 30, Seats: three},
+		{Name: "mid-clustered-peaks", Restaurants: 150, Couriers: 60, Orders: 2500, Day: day, Area: 250, Radius: 30, Clusters: 6, Peaks: true, Seats: mixed},
+		{Name: "full-local", Restaurants: 300, Couriers: 120, Orders: 5000, Day: day, Area: 150, Radius: 30, Seats: mixed},
+		{Name: "full-wide-local", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 400, Radius: 40, Peaks: true, Seats: mixed},
+		{Name: "full-uniform", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 400, Radius: 0, Seats: mixed},
+		{Name: "full-downtown", Restaurants: 300, Couriers: 60, Orders: 5000, Day: day, Area: 50, Radius: 15, Peaks: true, Seats: mixed},
+		{Name: "full-uniform-cap1", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 400, Radius: 0, Seats: one},
+		{Name: "overload-uniform", Restaurants: 100, Couriers: 40, Orders: 3000, Day: day, Area: 150, Radius: 0, Seats: two},
+		{Name: "skewed-prices", Restaurants: 100, Couriers: 25, Orders: 2000, Day: day, Area: 120, Radius: 35, SkewPrices: true, Peaks: true, Seats: mixed},
+		{Name: "short-day-burst", Restaurants: 60, Couriers: 40, Orders: 1500, Day: 3 * 3600, Area: 100, Radius: 30, Seats: four},
 	}
 }
 
@@ -140,15 +156,16 @@ func Scenarios() []Scenario {
 func Holdout() []Scenario {
 	const day = 10 * 3600
 	return []Scenario{
-		{Name: "one-courier", Restaurants: 3, Couriers: 1, Orders: 80, Day: day, Area: 40, Radius: 15},
-		{Name: "five-couriers-wide", Restaurants: 20, Couriers: 5, Orders: 300, Day: day, Area: 400, Radius: 40},
-		{Name: "instant-prep", Restaurants: 50, Couriers: 30, Orders: 1200, Day: day, Area: 100, Radius: 30, PrepMin: 0, PrepMax: 60},
-		{Name: "slow-prep", Restaurants: 50, Couriers: 30, Orders: 1200, Day: day, Area: 100, Radius: 30, PrepMin: 1800, PrepMax: 3600},
-		{Name: "short-hops", Restaurants: 80, Couriers: 15, Orders: 3000, Day: day, Area: 40, Radius: 4},
-		{Name: "one-restaurant", Restaurants: 1, Couriers: 25, Orders: 900, Day: day, Area: 100, Radius: 40},
-		{Name: "large-skewed-wide", Restaurants: 300, Couriers: 200, Orders: 5000, Day: day, Area: 300, Radius: 60, SkewPrices: true, Peaks: true},
-		{Name: "few-restaurants-clusters", Restaurants: 12, Couriers: 40, Orders: 1500, Day: day, Area: 300, Radius: 50, Clusters: 3},
-		{Name: "burst-hour", Restaurants: 100, Couriers: 100, Orders: 2000, Day: 3600, Area: 120, Radius: 30},
-		{Name: "sparse-trickle", Restaurants: 40, Couriers: 10, Orders: 60, Day: day, Area: 250, Radius: 40},
+		{Name: "one-courier", Restaurants: 3, Couriers: 1, Orders: 120, Day: day, Area: 40, Radius: 15, Seats: three},
+		{Name: "five-couriers-wide", Restaurants: 20, Couriers: 5, Orders: 300, Day: day, Area: 400, Radius: 40, Seats: two},
+		{Name: "instant-prep", Restaurants: 50, Couriers: 20, Orders: 1200, Day: day, Area: 100, Radius: 30, PrepMin: 0, PrepMax: 60, Seats: mixed},
+		{Name: "slow-prep", Restaurants: 50, Couriers: 20, Orders: 1200, Day: day, Area: 100, Radius: 30, PrepMin: 1800, PrepMax: 3600, Seats: four},
+		{Name: "short-hops", Restaurants: 80, Couriers: 8, Orders: 3000, Day: day, Area: 40, Radius: 4, Seats: three},
+		{Name: "one-restaurant", Restaurants: 1, Couriers: 15, Orders: 900, Day: day, Area: 100, Radius: 40, Seats: four},
+		{Name: "large-skewed-wide", Restaurants: 300, Couriers: 120, Orders: 5000, Day: day, Area: 300, Radius: 60, SkewPrices: true, Peaks: true, Seats: mixed},
+		{Name: "few-restaurants-clusters", Restaurants: 12, Couriers: 40, Orders: 1500, Day: day, Area: 300, Radius: 50, Clusters: 3, Seats: two},
+		{Name: "burst-hour", Restaurants: 100, Couriers: 100, Orders: 2000, Day: 3600, Area: 120, Radius: 30, Seats: one},
+		{Name: "sparse-trickle", Restaurants: 40, Couriers: 10, Orders: 60, Day: day, Area: 250, Radius: 40, Seats: mixed},
+		{Name: "small-day-cap1", Restaurants: 10, Couriers: 6, Orders: 250, Day: 6 * 3600, Area: 60, Radius: 20, Seats: one},
 	}
 }

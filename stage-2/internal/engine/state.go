@@ -6,6 +6,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"dispatch/internal/model"
@@ -166,24 +167,26 @@ func buildState(s *snapshot) (*state, error) {
 		if err := addToken(c.Token, caller{role: roleCourier, id: c.ID, courier: i}); err != nil {
 			return nil, err
 		}
-		if !validLocation(c.Location) || c.DeliveredCount < 0 {
+		if !validLocation(c.Location) || c.DeliveredCount < 0 || c.LeftAt < 0 ||
+			c.Capacity < model.MinCapacity || c.Capacity > model.MaxCapacity {
 			return nil, errors.New("invalid courier")
 		}
-		switch c.Status {
-		case model.Idle:
-			if c.Order != model.NoIndex {
-				return nil, errors.New("idle courier with an order")
+	}
+	held := make(map[int]bool)
+	for i := range w.Couriers {
+		c := &w.Couriers[i]
+		if len(c.Held) > c.Capacity {
+			return nil, errors.New("courier over capacity")
+		}
+		for _, idx := range c.Held {
+			if idx < 0 || idx >= len(w.Orders) || held[idx] || w.Orders[idx].Courier != i ||
+				(w.Orders[idx].Status != model.Dispatched && w.Orders[idx].Status != model.PickedUp) {
+				return nil, errors.New("courier holds an invalid order")
 			}
-		case model.ToPickup, model.ToDropoff:
-			if c.Order < 0 || c.Order >= len(w.Orders) || w.Orders[c.Order].Courier != i {
-				return nil, errors.New("courier with an invalid order")
-			}
-			if (c.Status == model.ToPickup) != (w.Orders[c.Order].Status == model.Dispatched) ||
-				(c.Status == model.ToDropoff) != (w.Orders[c.Order].Status == model.PickedUp) {
-				return nil, errors.New("courier state does not match its order")
-			}
-		default:
-			return nil, errors.New("invalid courier status")
+			held[idx] = true
+		}
+		if !model.ValidRoute(w.Orders, c.Held, c.Route) {
+			return nil, errors.New("courier route does not match its orders")
 		}
 	}
 	for i := range w.Orders {
@@ -204,7 +207,7 @@ func buildState(s *snapshot) (*state, error) {
 			}
 			w.Pending = append(w.Pending, i)
 		case model.Dispatched, model.PickedUp:
-			if o.Courier < 0 || o.Courier >= len(w.Couriers) || w.Couriers[o.Courier].Order != i {
+			if !held[i] {
 				return nil, errors.New("active order without its courier")
 			}
 		case model.Delivered:
@@ -243,13 +246,13 @@ func buildState(s *snapshot) (*state, error) {
 	for len(w.Plan.Queues) < len(w.Couriers) {
 		w.Plan.Queues = append(w.Plan.Queues, nil)
 	}
-	queued := make(map[int]bool)
+	// A plan is only an intention that its policy reconciles with the state on
+	// every use, so all it must not do is point outside the orders.
 	for _, q := range w.Plan.Queues {
-		for _, idx := range q {
-			if idx < 0 || idx >= len(w.Orders) || w.Orders[idx].Status != model.Placed || queued[idx] {
-				return nil, errors.New("invalid queue entry")
+		for _, s := range q {
+			if s.Order < 0 || s.Order >= len(w.Orders) {
+				return nil, errors.New("invalid plan entry")
 			}
-			queued[idx] = true
 		}
 	}
 	stats := &w.Plan.Stats
@@ -267,15 +270,20 @@ func validLocation(l model.Location) bool {
 // later request modifies, so it can be encoded without the lock.
 func (st *state) snapshot() *snapshot {
 	w := &st.world
-	queues := make([][]int, len(w.Plan.Queues))
+	queues := make([][]model.Stop, len(w.Plan.Queues))
 	for i, q := range w.Plan.Queues {
-		queues[i] = append([]int(nil), q...)
+		queues[i] = slices.Clone(q)
 	}
 	stats := w.Plan.Stats
 	stats.Samples = append([]model.Sample(nil), stats.Samples...)
+	couriers := slices.Clone(w.Couriers)
+	for i := range couriers {
+		couriers[i].Held = slices.Clone(couriers[i].Held)
+		couriers[i].Route = slices.Clone(couriers[i].Route)
+	}
 	return &snapshot{
 		Restaurants: w.Restaurants, // immutable between resets
-		Couriers:    append([]model.Courier(nil), w.Couriers...),
+		Couriers:    couriers,
 		Customers:   st.customers, // immutable between resets
 		OpsToken:    st.opsToken,
 		Orders:      append([]model.Order(nil), w.Orders...),

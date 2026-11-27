@@ -1,0 +1,264 @@
+// The operations console. It reads the day through the public API and writes
+// everything it receives as text, so ids may be any string.
+'use strict';
+
+(() => {
+  const byTestId = (id) => document.querySelector(`[data-testid="${id}"]`);
+  const byId = (id) => document.getElementById(id);
+
+  const ui = {
+    form: byId('access'),
+    token: byTestId('console-token'),
+    refresh: byTestId('console-refresh'),
+    tokenError: byTestId('console-error'),
+    failure: byId('failure'),
+    failureTitle: byId('failure-title'),
+    failureDetail: byId('failure-detail'),
+    progress: byId('progress'),
+    welcome: byId('welcome'),
+    day: byId('day'),
+    fleet: byId('fleet'),
+    couriers: byTestId('couriers'),
+    couriersEmpty: byId('couriers-empty'),
+    filter: byTestId('orders-status'),
+    orders: byTestId('orders'),
+    ordersEmpty: byId('orders-empty'),
+    ordersMore: byId('orders-more'),
+  };
+
+  const STATUS_LABELS = {
+    idle: 'Idle', to_pickup: 'To pickup', to_dropoff: 'To drop-off',
+    placed: 'placed', dispatched: 'dispatched', picked_up: 'picked up', delivered: 'delivered',
+  };
+
+  // The token last opened, null while there is none that may show the day.
+  let token = null;
+  let shown = false;     // whether a day is on the page
+  let loading = false;
+  let generation = 0;    // only the newest read may change the page
+  let controller = null;
+
+  class TokenRejected extends Error {}
+
+  // A header carries bytes, and the service compares the bytes of the token as
+  // UTF-8, so each byte travels as one character.
+  function bearer(value) {
+    const bytes = new TextEncoder().encode(value);
+    return 'Bearer ' + Array.from(bytes, (b) => String.fromCharCode(b)).join('');
+  }
+
+  // Control characters cannot travel in a header, so no such token can work.
+  const unsendable = /[\u0000-\u0008\u000a-\u001f\u007f]/;
+
+  async function read(path, signal) {
+    const response = await fetch(path, {
+      headers: { Authorization: bearer(token) }, cache: 'no-store', signal,
+    });
+    if (response.status === 401 || response.status === 403) throw new TokenRejected();
+    if (!response.ok) throw new Error(`${path.split('?')[0]} answered ${response.status}`);
+    return response.json();
+  }
+
+  async function load() {
+    const mine = ++generation;
+    if (controller) controller.abort();
+    controller = new AbortController();
+    const { signal } = controller;
+    const status = ui.filter.value;
+    setLoading(true);
+    try {
+      if (unsendable.test(token)) throw new TokenRejected();
+      const orders = '/orders?limit=50' + (status ? `&status=${encodeURIComponent(status)}` : '');
+      const [summary, fleet, list] = await Promise.all([
+        read('/summary', signal), read('/couriers', signal), read(orders, signal),
+      ]);
+      if (mine !== generation) return;
+      renderSummary(summary);
+      renderCouriers(fleet.couriers);
+      renderOrders(list, status);
+      shown = true;
+      ui.day.hidden = false;
+      ui.welcome.hidden = true;
+      ui.tokenError.hidden = true;
+      ui.failure.hidden = true;
+      setLoading(false);
+    } catch (error) {
+      if (mine !== generation) return;
+      controller.abort();
+      setLoading(false);
+      if (error instanceof TokenRejected) {
+        token = null;
+        clearDay();
+        ui.welcome.hidden = true;
+        ui.failure.hidden = true;
+        ui.tokenError.hidden = false;
+      } else {
+        showFailure(error);
+      }
+    }
+  }
+
+  function setLoading(value) {
+    loading = value;
+    ui.progress.hidden = !value;
+    document.body.classList.toggle('is-loading', value);
+    ui.day.setAttribute('aria-busy', String(value));
+    if (!value) ui.orders.classList.remove('is-pending');
+  }
+
+  function showFailure(error) {
+    ui.failureTitle.textContent = shown ? 'Could not refresh.' : 'Could not read the day.';
+    const reason = error instanceof TypeError ? 'The service could not be reached.' : `${error.message}.`;
+    ui.failureDetail.textContent = shown
+      ? `${reason} What you see is the day as last read.`
+      : `${reason} Choose Open to try again.`;
+    ui.failure.hidden = false;
+    if (!shown) ui.welcome.hidden = false;
+    // A list emptied for a new filter says why it stays empty.
+    if (shown && ui.orders.childElementCount === 0) {
+      ui.ordersEmpty.textContent = 'The orders could not be read.';
+      ui.ordersEmpty.hidden = false;
+    }
+  }
+
+  function clearDay() {
+    shown = false;
+    ui.day.hidden = true;
+    for (const field of ['at', 'accepted', 'delivered', 'value']) byTestId(`summary-${field}`).textContent = '';
+    for (const note of ui.day.querySelectorAll('.note')) note.textContent = '';
+    ui.fleet.replaceChildren();
+    ui.couriers.replaceChildren();
+    ui.orders.replaceChildren();
+    ui.couriersEmpty.hidden = true;
+    ui.ordersEmpty.hidden = true;
+    ui.ordersMore.hidden = true;
+  }
+
+  // ---- rendering ----
+
+  function element(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function tagged(node, testId) {
+    node.setAttribute('data-testid', testId);
+    return node;
+  }
+
+  const clock = (seconds) => {
+    const pad = (n) => String(n).padStart(2, '0');
+    const days = Math.floor(seconds / 86400);
+    const text = `${pad(Math.floor(seconds / 3600) % 24)}:${pad(Math.floor(seconds / 60) % 60)}`;
+    return days > 0 ? `day ${days + 1}, ${text}` : text;
+  };
+
+  const shekels = (agorot) =>
+    '₪' + (agorot / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  function renderSummary(summary) {
+    for (const field of ['at', 'accepted', 'delivered', 'value']) {
+      byTestId(`summary-${field}`).textContent = String(summary[field]);
+    }
+    byId('note-at').textContent = `${clock(summary.at)} since the day started`;
+    const open = summary.accepted - summary.delivered;
+    byId('note-accepted').textContent = open === 1 ? '1 not yet delivered' : `${open} not yet delivered`;
+    const share = summary.accepted ? Math.floor((100 * summary.delivered) / summary.accepted) : 0;
+    byId('note-delivered').textContent = summary.accepted ? `${share}% of accepted orders` : 'no orders yet';
+    byId('note-value').textContent = shekels(summary.value);
+    byTestId('summary-value').classList.toggle('negative', summary.value < 0);
+  }
+
+  const badge = (status, testId) => tagged(element('span', `badge badge-${status}`, status), testId);
+
+  function courierRow(courier) {
+    const id = courier.courier_id;
+    const row = tagged(element('div', 'row courier-grid'), `courier-${id}`);
+    row.append(element('span', 'id', id));
+    row.append(badge(courier.status, `courier-${id}-status`));
+
+    const load = element('span', 'load');
+    const held = courier.order_ids.length;
+    load.append(tagged(element('span', 'load-text', `${held}/${courier.capacity}`), `courier-${id}-load`));
+    const pips = element('span', 'pips');
+    pips.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < courier.capacity; i++) pips.append(element('i', i < held ? 'full' : ''));
+    load.append(pips);
+    row.append(load);
+
+    const route = tagged(element('span', 'route'), `courier-${id}-route`);
+    courier.route.forEach((stop, i) => {
+      if (i > 0) route.append(element('span', 'then', ' > '));
+      route.append(element('span', `stop stop-${stop.action}`, `${stop.action} ${stop.order_id}`));
+    });
+    row.append(route);
+    return row;
+  }
+
+  function renderCouriers(couriers) {
+    const counts = { idle: 0, to_pickup: 0, to_dropoff: 0 };
+    const rows = document.createDocumentFragment();
+    for (const courier of couriers) {
+      counts[courier.status] += 1;
+      rows.append(courierRow(courier));
+    }
+    ui.couriers.replaceChildren(rows);
+    ui.couriersEmpty.hidden = couriers.length > 0;
+    ui.fleet.replaceChildren(...Object.entries(counts).map(([status, n]) => {
+      const item = element('li', `chip chip-${status}`);
+      item.append(element('b', '', String(n)), ` ${STATUS_LABELS[status].toLowerCase()}`);
+      return item;
+    }));
+  }
+
+  function orderRow(order) {
+    const id = order.order_id;
+    const row = tagged(element('div', 'row order-grid'), `order-${id}`);
+    row.append(element('span', 'id', id));
+    row.append(badge(order.status, `order-${id}-status`));
+    row.append(tagged(element('span', 'courier-ref', order.courier_id || ''), `order-${id}-courier`));
+    row.append(element('span', 'price', shekels(order.price)));
+    row.append(element('span', 'promised', clock(order.promised_by)));
+    return row;
+  }
+
+  function renderOrders(list, status) {
+    const rows = document.createDocumentFragment();
+    for (const order of list.orders) rows.append(orderRow(order));
+    ui.orders.replaceChildren(rows);
+    ui.ordersEmpty.textContent = status
+      ? `No orders are ${STATUS_LABELS[status]} right now.`
+      : 'No orders have been placed yet.';
+    ui.ordersEmpty.hidden = list.orders.length > 0;
+    ui.ordersMore.hidden = !list.has_more;
+  }
+
+  // ---- actions ----
+
+  ui.form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    // Nothing of an earlier day stays up while another token is being tried.
+    clearDay();
+    ui.welcome.hidden = true;
+    ui.tokenError.hidden = true;
+    ui.failure.hidden = true;
+    token = ui.token.value;
+    load();
+  });
+
+  ui.refresh.addEventListener('click', () => {
+    if (token !== null && (shown || loading)) load();
+  });
+
+  ui.filter.addEventListener('change', () => {
+    if (token === null || !(shown || loading)) return;
+    // Rows of the previous filter would be wrong from this moment on.
+    ui.orders.replaceChildren();
+    ui.orders.classList.add('is-pending');
+    ui.ordersEmpty.hidden = true;
+    ui.ordersMore.hidden = true;
+    load();
+  });
+})();

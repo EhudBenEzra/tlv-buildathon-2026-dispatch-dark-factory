@@ -47,17 +47,13 @@ type TickBody struct {
 }
 
 type placeResult struct {
-	Order      OrderView      `json:"order"`
-	Dispatches []DispatchView `json:"dispatches"`
+	Order OrderView `json:"order"`
+	dispatchResult
 }
 
 type reportResult struct {
-	Courier    CourierView    `json:"courier"`
-	Dispatches []DispatchView `json:"dispatches"`
-}
-
-type tickResult struct {
-	Dispatches []DispatchView `json:"dispatches"`
+	Courier CourierView `json:"courier"`
+	dispatchResult
 }
 
 func (e *Engine) authenticate(token string) (caller, *Error) {
@@ -215,8 +211,8 @@ func (e *Engine) place(who caller, body PlaceOrderBody, ch *changes) (Response, 
 	st.orders[w.Orders[idx].ID] = idx
 	ch.order(idx)
 	st.at = body.At
-	dispatches := e.dispatch(model.OnPlace, ch)
-	return jsonResponse(http.StatusCreated, placeResult{st.orderView(idx), dispatches}), nil
+	done := e.dispatch(model.OnPlace, model.NoIndex, ch)
+	return jsonResponse(http.StatusCreated, placeResult{st.orderView(idx, st.at), done}), nil
 }
 
 // Report handles POST /couriers/{courier_id}/reports.
@@ -239,50 +235,82 @@ func (e *Engine) report(ci int, body ReportBody, ch *changes) (Response, *Error)
 	st := e.st
 	w := &st.world
 	c := &w.Couriers[ci]
-	oi := c.Order
-	if oi == model.NoIndex || w.Orders[oi].ID != body.OrderID {
+	oi := model.NoIndex
+	for _, i := range c.Held {
+		if w.Orders[i].ID == body.OrderID {
+			oi = i
+		}
+	}
+	if oi == model.NoIndex {
 		return Response{}, errWrongOrder
 	}
+	stop := model.Stop{Order: oi, Pickup: body.Event == EventPickedUp}
+	if len(c.Route) == 0 || c.Route[0] != stop {
+		return Response{}, errWrongState
+	}
 	o := &w.Orders[oi]
-	switch body.Event {
-	case EventPickedUp:
-		if c.Status != model.ToPickup {
-			return Response{}, errWrongState
-		}
-		if body.At < o.ReadyAt {
-			return Response{}, errNotReady
-		}
+	if stop.Pickup && body.At < o.ReadyAt {
+		return Response{}, errNotReady
+	}
+
+	here := o.Location(stop.Pickup)
+	st.shareLeg(c, here, ch)
+	c.Location = here
+	c.LeftAt = body.At // for the next stop, once this response arrives
+	c.Route = slices.Delete(c.Route, 0, 1)
+	if plan := w.Plan.Queues[ci]; slices.Contains(plan, stop) {
+		w.Plan.Queues[ci] = slices.DeleteFunc(plan, func(s model.Stop) bool { return s == stop })
+	}
+	if stop.Pickup {
 		o.Status = model.PickedUp
 		o.PickedUpAt = body.At
-		c.Status = model.ToDropoff
-		c.Location = o.Pickup
-	case EventDelivered:
-		if c.Status != model.ToDropoff {
-			return Response{}, errWrongState
-		}
+	} else {
 		o.Status = model.Delivered
 		o.DeliveredAt = body.At
-		c.Status = model.Idle
-		c.Order = model.NoIndex
-		c.Location = o.Dropoff
+		c.Held = slices.DeleteFunc(c.Held, func(i int) bool { return i == oi })
 		c.DeliveredCount++
-		rest, fee, platform := model.Split(o.Price, o.Pickup, o.Dropoff)
-		st.ledgerPos[o.ID] = len(st.ledger)
-		st.ledger = append(st.ledger, model.LedgerEntry{
-			OrderID:      o.ID,
-			CourierID:    c.ID,
-			RestaurantID: o.RestaurantID,
-			Price:        o.Price,
-			Restaurant:   rest,
-			Courier:      fee,
-			Platform:     platform,
-		})
+		st.settle(oi, c.ID)
 	}
 	ch.order(oi)
 	ch.courier(ci)
 	st.at = body.At
-	dispatches := e.dispatch(model.OnReport, ch)
-	return jsonResponse(http.StatusOK, reportResult{st.courierView(ci), dispatches}), nil
+	done := e.dispatch(model.OnReport, ci, ch)
+	return jsonResponse(http.StatusOK, reportResult{st.courierView(ci), done}), nil
+}
+
+// shareLeg pays the leg that ends at the stop being reported to the orders that
+// were on board when the courier left for it.
+func (st *state) shareLeg(c *model.Courier, to model.Location, ch *changes) {
+	var onBoard []int
+	for _, i := range c.Held {
+		if st.world.Orders[i].Status == model.PickedUp {
+			onBoard = append(onBoard, i)
+		}
+	}
+	if len(onBoard) == 0 {
+		return
+	}
+	share := model.LegShare(c.Location, to, len(onBoard))
+	for _, i := range onBoard {
+		st.world.Orders[i].Pay += share
+		ch.order(i)
+	}
+}
+
+// settle splits the price of a delivered order and enters it in the ledger.
+func (st *state) settle(oi int, courierID string) {
+	o := &st.world.Orders[oi]
+	rest, fee, platform := model.Split(o.Price, o.Pay)
+	st.ledgerPos[o.ID] = len(st.ledger)
+	st.ledger = append(st.ledger, model.LedgerEntry{
+		OrderID:      o.ID,
+		CourierID:    courierID,
+		RestaurantID: o.RestaurantID,
+		Price:        o.Price,
+		Restaurant:   rest,
+		Courier:      fee,
+		Platform:     platform,
+	})
 }
 
 // Tick handles POST /ticks.
@@ -295,91 +323,7 @@ func (e *Engine) Tick(call Call, body TickBody, invalid *Error) Response {
 		at:      body.At,
 		apply: func(_ caller, ch *changes) (Response, *Error) {
 			e.st.at = body.At
-			dispatches := e.dispatch(model.OnTick, ch)
-			return jsonResponse(http.StatusOK, tickResult{dispatches}), nil
+			return jsonResponse(http.StatusOK, e.dispatch(model.OnTick, model.NoIndex, ch)), nil
 		},
 	})
-}
-
-// dispatch issues the dispatches of the current request: what the policy chooses,
-// followed by whatever is still needed so that no courier stays idle while an
-// order is undispatched past its promised_by.
-func (e *Engine) dispatch(trigger model.Trigger, ch *changes) []DispatchView {
-	st := e.st
-	out := []DispatchView{}
-	for _, a := range e.policy.Dispatch(&st.world, st.at, trigger) {
-		if st.assign(a, ch) {
-			out = append(out, DispatchView{st.world.Couriers[a.Courier].ID, st.world.Orders[a.Order].ID})
-		}
-	}
-	for _, a := range st.overdueAssignments() {
-		if st.assign(a, ch) {
-			out = append(out, DispatchView{st.world.Couriers[a.Courier].ID, st.world.Orders[a.Order].ID})
-		}
-	}
-	return out
-}
-
-// assign dispatches an order if the courier is idle and the order undispatched,
-// and reports whether it did. This is the only place a dispatch happens.
-func (st *state) assign(a model.Assignment, ch *changes) bool {
-	w := &st.world
-	if a.Courier < 0 || a.Courier >= len(w.Couriers) {
-		return false
-	}
-	pos, pending := slices.BinarySearch(w.Pending, a.Order)
-	c := &w.Couriers[a.Courier]
-	if !pending || c.Status != model.Idle {
-		return false
-	}
-	o := &w.Orders[a.Order]
-	o.Status = model.Dispatched
-	o.Courier = a.Courier
-	o.DispatchedAt = st.at
-	c.Status = model.ToPickup
-	c.Order = a.Order
-	w.Pending = slices.Delete(w.Pending, pos, pos+1)
-	for i, q := range w.Plan.Queues {
-		if k := slices.Index(q, a.Order); k >= 0 {
-			w.Plan.Queues[i] = slices.Delete(q, k, k+1)
-		}
-	}
-	ch.order(a.Order)
-	ch.courier(a.Courier)
-	return true
-}
-
-// overdueAssignments pairs every order that is past its promised_by with an idle
-// courier, nearest first, for as long as idle couriers last. A policy normally
-// leaves nothing to do here; this makes the rule independent of the policy.
-func (st *state) overdueAssignments() []model.Assignment {
-	w := &st.world
-	var out []model.Assignment
-	var used map[int]bool
-	for _, oi := range w.Pending {
-		o := &w.Orders[oi]
-		if o.PromisedBy >= st.at {
-			continue
-		}
-		best := model.NoIndex
-		var bestDist int64
-		for ci := range w.Couriers {
-			if w.Couriers[ci].Status != model.Idle || used[ci] {
-				continue
-			}
-			d := model.Travel(w.Couriers[ci].Location, o.Pickup)
-			if best == model.NoIndex || d < bestDist {
-				best, bestDist = ci, d
-			}
-		}
-		if best == model.NoIndex {
-			break
-		}
-		if used == nil {
-			used = make(map[int]bool)
-		}
-		used[best] = true
-		out = append(out, model.Assignment{Courier: best, Order: oi})
-	}
-	return out
 }

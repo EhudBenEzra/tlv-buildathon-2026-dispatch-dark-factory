@@ -6,46 +6,88 @@ import (
 	"dispatch/internal/model"
 )
 
-// Baseline is the starting policy of section 12 of the specification, written
+// Baseline is the starting policy of the stage 2 specification, written
 // independently of the production planner as the yardstick for it:
 //
-//   - a queue of orders per courier, valued by carrying them in turn from when and
-//     where the courier is next free; impossible if an order would be dispatched
-//     after its promised_by or arrive more than 1,800 seconds late;
-//   - a new order goes where a queue's value rises most (ties: lowest courier_id,
-//     then earliest position) and is refused unless that rise is at least three
-//     quarters of its price;
-//   - at every request each idle courier is dispatched the head of its queue.
+//   - a plan of stops per courier: the stops of its route, with a pickup and a
+//     drop-off for every order planned for it and not yet dispatched. Its value is
+//     what the orders earn when the courier makes the stops in turn; it is
+//     impossible if the courier would have more orders on board than its capacity,
+//     would leave for a pickup after the order's promised_by, or would deliver more
+//     than 1,800 seconds late;
+//   - a new order's pickup and drop-off are tried at every pair of positions in
+//     every plan, leaving the next stop of a courier on its way where it is. It goes
+//     where a plan's value rises most (ties: lowest courier_id, earliest pickup,
+//     earliest drop-off) and is refused unless the rise is at least three quarters
+//     of its price;
+//   - at every request each courier with room is dispatched the planned orders
+//     whose pickups come first in its plan, and its route becomes the plan's stops
+//     for the orders it holds.
+//
+// A plan always begins with the next stop of a courier on its way, which is the
+// one stop that is already decided.
 type Baseline struct{}
 
-func baselineFree(w *model.World, i int, now int64) (int64, model.Location) {
-	c := &w.Couriers[i]
-	if c.Status == model.Idle {
-		return now, c.Location
+// planValue walks a courier through a plan.
+func planValue(w *model.World, ci int, now int64, plan []model.Stop) (int64, bool) {
+	c := &w.Couriers[ci]
+	t, at := now, c.Location
+	if len(c.Route) > 0 {
+		t = c.LeftAt
 	}
-	o := &w.Orders[c.Order]
-	if c.Status == model.ToPickup {
-		arrive := o.DispatchedAt + model.Travel(c.Location, o.Pickup)
-		return max(now, max(arrive, o.ReadyAt)+model.Travel(o.Pickup, o.Dropoff)), o.Dropoff
+	onBoard := 0
+	for _, i := range c.Held {
+		if w.Orders[i].Status == model.PickedUp {
+			onBoard++
+		}
 	}
-	return max(now, o.PickedUpAt+model.Travel(o.Pickup, o.Dropoff)), o.Dropoff
-}
-
-func queueValue(w *model.World, free int64, from model.Location, queue []int) (int64, bool) {
 	var total int64
-	for _, i := range queue {
-		o := &w.Orders[i]
-		if free > o.PromisedBy {
+	for _, s := range plan {
+		o := &w.Orders[s.Order]
+		place := o.Location(s.Pickup)
+		if s.Pickup && t > o.PromisedBy {
 			return 0, false
 		}
-		end := max(free+model.Travel(from, o.Pickup), o.ReadyAt) + model.Travel(o.Pickup, o.Dropoff)
-		if end-o.PromisedBy > model.LateWindow {
-			return 0, false
+		arrive := max(t+model.Travel(at, place), now)
+		if s.Pickup {
+			if onBoard++; onBoard > c.Capacity {
+				return 0, false
+			}
+			t = max(arrive, o.ReadyAt)
+		} else {
+			if arrive-o.PromisedBy > model.LateWindow {
+				return 0, false
+			}
+			total += model.DeliveredValue(o.Price, o.PromisedBy, arrive)
+			onBoard--
+			t = arrive
 		}
-		total += model.DeliveredValue(o.Price, o.PromisedBy, end)
-		free, from = end, o.Dropoff
+		at = place
 	}
 	return total, true
+}
+
+// complete is a courier's stored plan with any stops of its route that it lacks,
+// which are those of dispatches the engine made on its own to keep a rule.
+func complete(w *model.World, ci int) []model.Stop {
+	plan := slices.Clone(w.Plan.Queues[ci])
+	for _, s := range w.Couriers[ci].Route {
+		if !slices.Contains(plan, s) {
+			plan = append(plan, s)
+		}
+	}
+	return plan
+}
+
+// onWay is the plan of a courier when no request of its own is being answered: it
+// begins with the next stop of its route.
+func onWay(w *model.World, ci int) []model.Stop {
+	plan := complete(w, ci)
+	if route := w.Couriers[ci].Route; len(route) > 0 {
+		k := slices.Index(plan, route[0])
+		plan = slices.Insert(slices.Delete(plan, k, k+1), 0, route[0])
+	}
+	return plan
 }
 
 // Admit implements model.Policy.
@@ -53,36 +95,70 @@ func (Baseline) Admit(w *model.World, now int64, idx int) bool {
 	for len(w.Plan.Queues) < len(w.Couriers) {
 		w.Plan.Queues = append(w.Plan.Queues, nil)
 	}
-	bestCourier, bestPos := -1, 0
+	best := -1
 	var bestRise int64
-	for c := range w.Couriers {
-		free, from := baselineFree(w, c, now)
-		queue := w.Plan.Queues[c]
-		before, ok := queueValue(w, free, from, queue)
+	var bestPlan []model.Stop
+	var trial []model.Stop
+	price := w.Orders[idx].Price
+	for ci := range w.Couriers {
+		plan := onWay(w, ci)
+		before, ok := planValue(w, ci, now, plan)
 		if !ok {
 			continue
 		}
-		for pos := 0; pos <= len(queue); pos++ {
-			after, ok := queueValue(w, free, from, slices.Insert(slices.Clone(queue), pos, idx))
-			if ok && (bestCourier < 0 || after-before > bestRise) {
-				bestCourier, bestPos, bestRise = c, pos, after-before
+		first := 0
+		if len(w.Couriers[ci].Route) > 0 {
+			first = 1
+		}
+		for i := first; i <= len(plan); i++ {
+			for j := i; j <= len(plan); j++ {
+				trial = append(append(trial[:0], plan[:i]...), model.Stop{Order: idx, Pickup: true})
+				trial = append(append(append(trial, plan[i:j]...), model.Stop{Order: idx}), plan[j:]...)
+				after, ok := planValue(w, ci, now, trial)
+				if ok && (best < 0 || after-before > bestRise) {
+					best, bestRise = ci, after-before
+					bestPlan = append(bestPlan[:0], trial...)
+				}
 			}
 		}
 	}
-	if bestCourier < 0 || 4*bestRise < 3*w.Orders[idx].Price {
+	if best < 0 || 4*bestRise < 3*price {
 		return false
 	}
-	w.Plan.Queues[bestCourier] = slices.Insert(w.Plan.Queues[bestCourier], bestPos, idx)
+	w.Plan.Queues[best] = slices.Clone(bestPlan)
 	return true
 }
 
 // Dispatch implements model.Policy.
-func (Baseline) Dispatch(w *model.World, _ int64, _ model.Trigger) []model.Assignment {
-	var out []model.Assignment
-	for c := range w.Plan.Queues {
-		if w.Couriers[c].Status == model.Idle && len(w.Plan.Queues[c]) > 0 {
-			out = append(out, model.Assignment{Courier: c, Order: w.Plan.Queues[c][0]})
-			w.Plan.Queues[c] = w.Plan.Queues[c][1:]
+func (Baseline) Dispatch(w *model.World, _ int64, _ model.Trigger, _ int) model.Decision {
+	for len(w.Plan.Queues) < len(w.Couriers) {
+		w.Plan.Queues = append(w.Plan.Queues, nil)
+	}
+	var out model.Decision
+	for ci := range w.Couriers {
+		plan := complete(w, ci)
+		if len(plan) == 0 {
+			continue
+		}
+		w.Plan.Queues[ci] = plan
+		c := &w.Couriers[ci]
+		room := c.Capacity - len(c.Held)
+		sent := map[int]bool{}
+		for _, s := range plan {
+			if room > 0 && s.Pickup && w.Orders[s.Order].Status == model.Placed {
+				out.Dispatches = append(out.Dispatches, model.Assignment{Courier: ci, Order: s.Order})
+				sent[s.Order] = true
+				room--
+			}
+		}
+		var route []model.Stop
+		for _, s := range plan {
+			if sent[s.Order] || w.Orders[s.Order].Status != model.Placed && w.Orders[s.Order].Courier == ci {
+				route = append(route, s)
+			}
+		}
+		if len(route) > 0 {
+			out.Routes = append(out.Routes, model.Route{Courier: ci, Stops: route})
 		}
 	}
 	return out

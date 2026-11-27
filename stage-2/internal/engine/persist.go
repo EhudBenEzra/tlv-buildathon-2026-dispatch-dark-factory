@@ -26,6 +26,7 @@ type record struct {
 	Sample   *model.Sample       `json:"sample,omitempty"`
 	Deadhead int64               `json:"deadhead,omitempty"`
 	Pressure int64               `json:"pressure,omitempty"`
+	Sharing  int64               `json:"sharing,omitempty"`
 	Reply    *idemRecord         `json:"reply"`
 }
 
@@ -40,8 +41,8 @@ type courierChange struct {
 }
 
 type queueChange struct {
-	Courier int   `json:"c"`
-	Queue   []int `json:"q"`
+	Courier int          `json:"c"`
+	Queue   []model.Stop `json:"q"`
 }
 
 func encodeFrame(kind byte, v any) ([]byte, error) {
@@ -105,6 +106,7 @@ func (r *replayer) apply(rec *record) error {
 	}
 	s.Plan.Stats.Deadhead = rec.Deadhead
 	s.Plan.Stats.Pressure = rec.Pressure
+	s.Plan.Stats.Sharing = rec.Sharing
 	if rec.Reply != nil {
 		s.Replies = append(s.Replies, rec.Reply)
 	}

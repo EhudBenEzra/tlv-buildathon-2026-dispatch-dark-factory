@@ -10,6 +10,7 @@ import (
 	"runtime/debug"
 	"strings"
 
+	"dispatch/internal/console"
 	"dispatch/internal/engine"
 )
 
@@ -26,6 +27,11 @@ type Server struct{ engine *engine.Engine }
 // New builds the handler.
 func New(e *engine.Engine) *Server { return &Server{engine: e} }
 
+// isRead reports whether a request only reads.
+func isRead(r *http.Request) bool {
+	return r.Method == http.MethodGet || r.Method == http.MethodHead
+}
+
 // ServeHTTP routes a request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
@@ -36,6 +42,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}))
 		}
 	}()
+	if isRead(r) && console.Serve(w, r.URL.Path) {
+		return
+	}
 	write(w, s.route(w, r))
 }
 
@@ -73,7 +82,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) engine.Response {
 	if !ok {
 		return notFound()
 	}
-	get := r.Method == http.MethodGet || r.Method == http.MethodHead
+	get := isRead(r)
 	post := r.Method == http.MethodPost
 
 	switch {
@@ -100,7 +109,11 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) engine.Response {
 		return s.engine.ListOrders(token(r), q, bad)
 
 	case len(parts) == 2 && parts[0] == "orders" && get:
-		return s.engine.GetOrder(token(r), parts[1])
+		q, bad := query(r)
+		return s.engine.GetOrder(token(r), parts[1], q, bad)
+
+	case len(parts) == 1 && parts[0] == "couriers" && get:
+		return s.engine.ListCouriers(token(r))
 
 	case len(parts) == 2 && parts[0] == "couriers" && get:
 		return s.engine.GetCourier(token(r), parts[1])
@@ -120,7 +133,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) engine.Response {
 		return s.engine.Ledger(token(r), q, bad)
 
 	case len(parts) == 1 && parts[0] == "summary" && get:
-		return s.engine.Summary(token(r))
+		q, bad := query(r)
+		return s.engine.Summary(token(r), q, bad)
 	}
 	return notFound()
 }

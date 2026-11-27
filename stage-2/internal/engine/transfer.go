@@ -23,6 +23,7 @@ type CourierSeed struct {
 	ID       string
 	Location model.Location
 	Token    string
+	Capacity int // 0 when the body names none, which means one
 }
 
 // ResetBody is the body of POST /_test/reset after type validation.
@@ -91,8 +92,15 @@ func resetSnapshot(body ResetBody) (*snapshot, *Error) {
 		if !validLocation(c.Location) {
 			return nil, Invalid("courier location out of range")
 		}
+		capacity := c.Capacity
+		if capacity == 0 {
+			capacity = model.MinCapacity
+		}
+		if capacity < model.MinCapacity || capacity > model.MaxCapacity {
+			return nil, Invalid("capacity out of range")
+		}
 		snap.Couriers = append(snap.Couriers, model.Courier{
-			ID: c.ID, Token: c.Token, Status: model.Idle, Location: c.Location, Order: model.NoIndex,
+			ID: c.ID, Token: c.Token, Capacity: capacity, Location: c.Location,
 		})
 	}
 	for _, c := range body.Customers {
@@ -138,7 +146,8 @@ func internalError(what string, err error) Response {
 
 const (
 	exportFormat  = "dispatch.state"
-	exportVersion = 2
+	exportVersion = 3
+	stage1Version = 2 // the documents of the stage 1 service, imported by upgrading
 	maxStateBytes = 1 << 30
 )
 
@@ -197,7 +206,9 @@ func decodeExport(fields map[string]any) (*snapshot, error) {
 	version, _ := fields["version"].(json.Number)
 	sum, _ := fields["sha256"].(string)
 	data, _ := fields["state"].(string)
-	if len(fields) != 4 || format != exportFormat || version.String() != strconv.Itoa(exportVersion) {
+	current := version.String() == strconv.Itoa(exportVersion)
+	previous := version.String() == strconv.Itoa(stage1Version)
+	if len(fields) != 4 || format != exportFormat || !current && !previous {
 		return nil, errors.New("unrecognised envelope")
 	}
 	if sum != digest(data) {
@@ -213,12 +224,21 @@ func decodeExport(fields map[string]any) (*snapshot, error) {
 	}
 	dec := json.NewDecoder(io.LimitReader(zr, maxStateBytes))
 	dec.DisallowUnknownFields()
-	var snap snapshot
-	if err := dec.Decode(&snap); err != nil {
+	var snap *snapshot
+	if previous {
+		var old stage1Snapshot
+		if err = dec.Decode(&old); err == nil {
+			snap, err = old.upgrade()
+		}
+	} else {
+		snap = &snapshot{}
+		err = dec.Decode(snap)
+	}
+	if err != nil {
 		return nil, errors.New("invalid state")
 	}
 	if _, err := io.Copy(io.Discard, zr); err != nil {
 		return nil, errors.New("corrupt compression")
 	}
-	return &snap, nil
+	return snap, nil
 }

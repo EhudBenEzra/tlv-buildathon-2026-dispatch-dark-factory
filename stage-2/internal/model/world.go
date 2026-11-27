@@ -14,10 +14,12 @@ type World struct {
 // with the rest of the state so that a restarted or imported service decides
 // exactly as the original one would have.
 type Plan struct {
-	// Queues holds, per courier, the order indices the policy intends to give that
-	// courier next. A queue is only an intention: nothing is dispatched by it.
-	Queues [][]int `json:"queues"`
-	Stats  Stats   `json:"stats"`
+	// Queues holds, per courier, the stops the policy intends it to make, in
+	// order: those of its route interleaved with those of orders it means to
+	// dispatch to it later. A plan is only an intention. Dispatches and routes
+	// change nothing until the policy returns them.
+	Queues [][]Stop `json:"queues"`
+	Stats  Stats    `json:"stats"`
 }
 
 // SampleCap bounds the demand history.
@@ -27,7 +29,7 @@ const SampleCap = 512
 type Sample struct {
 	At    int64 `json:"at"`
 	Price int64 `json:"price"`
-	Work  int64 `json:"work"` // estimated courier seconds the order needs
+	Work  int64 `json:"work"` // courier seconds the order would take on its own
 }
 
 // Stats is the demand history a policy keeps.
@@ -36,6 +38,7 @@ type Stats struct {
 	Total    int64    `json:"total"`    // number of samples ever added
 	Deadhead int64    `json:"deadhead"` // moving average of unproductive seconds per job
 	Pressure int64    `json:"pressure"` // policy-defined load signal, in millionths
+	Sharing  int64    `json:"sharing"`  // courier time an order adds relative to its own, in millionths
 }
 
 // Add appends a sample, overwriting the oldest one once the ring is full.
@@ -59,6 +62,20 @@ type Assignment struct {
 	Order   int
 }
 
+// Route replaces a courier's route.
+type Route struct {
+	Courier int
+	Stops   []Stop
+}
+
+// Decision is what a policy does at one dispatch opportunity. The routes apply
+// after the dispatches, each of which adds the order's two stops to the end of
+// its courier's route.
+type Decision struct {
+	Dispatches []Assignment
+	Routes     []Route
+}
+
 // Trigger says which kind of request gives the policy the chance to dispatch.
 type Trigger int
 
@@ -69,14 +86,17 @@ const (
 	OnTick
 )
 
-// Policy decides which orders are accepted and which courier carries which order
-// when. Implementations must be deterministic functions of the World and the
-// arguments.
+// Policy decides which orders are accepted, which courier carries which order and
+// in which sequence. Implementations must be deterministic functions of the World
+// and the arguments.
 type Policy interface {
 	// Admit decides on a new order stored at w.Orders[idx] and not yet pending.
 	// A policy that returns false may record demand statistics but must leave the
 	// queues untouched.
 	Admit(w *World, now int64, idx int) bool
-	// Dispatch returns the assignments to issue at time now.
-	Dispatch(w *World, now int64, trigger Trigger) []Assignment
+	// Dispatch returns what to do at time now. reporter is the courier whose
+	// report is being answered, and may have its whole route reordered; it is
+	// NoIndex for other requests. Any other courier with a route is on its way
+	// and keeps its next stop.
+	Dispatch(w *World, now int64, trigger Trigger, reporter int) Decision
 }

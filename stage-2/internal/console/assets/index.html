@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dispatch · Operations</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/console/console.css">
+  <script src="/console/console.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>Dispatch</h1>
+        <p>Operations console</p>
+      </div>
+    </div>
+    <form class="access" id="access" autocomplete="off">
+      <label for="token">Ops token</label>
+      <input id="token" data-testid="console-token" type="text" spellcheck="false"
+             autocapitalize="off" autocomplete="off" placeholder="Paste the ops token">
+      <button class="button primary" data-testid="console-open" type="submit">Open</button>
+      <button class="button" data-testid="console-refresh" type="button">Refresh</button>
+    </form>
+  </header>
+
+  <main>
+    <div class="banner banner-error" id="token-error" data-testid="console-error" role="alert" hidden>
+      <strong>Token not accepted.</strong>
+      <span>That is not the ops token, so nothing is shown. Check it and open again.</span>
+    </div>
+    <div class="banner banner-warning" id="failure" role="alert" hidden>
+      <strong id="failure-title"></strong>
+      <span id="failure-detail"></span>
+    </div>
+    <p class="progress" id="progress" role="status" hidden>
+      <span class="spinner" aria-hidden="true"></span>Reading the day…
+    </p>
+
+    <section class="welcome" id="welcome">
+      <div class="welcome-art" aria-hidden="true"><span></span><span></span><span></span></div>
+      <h2>See the day as it stands</h2>
+      <p>Enter the ops token and choose <b>Open</b> to read the summary, every courier and the orders.</p>
+    </section>
+
+    <div id="day" hidden>
+      <section class="summary" aria-label="Summary of the day">
+        <article class="metric">
+          <h2>Time of day</h2>
+          <p class="figure" data-testid="summary-at"></p>
+          <p class="note" id="note-at"></p>
+        </article>
+        <article class="metric">
+          <h2>Accepted orders</h2>
+          <p class="figure" data-testid="summary-accepted"></p>
+          <p class="note" id="note-accepted"></p>
+        </article>
+        <article class="metric">
+          <h2>Delivered</h2>
+          <p class="figure" data-testid="summary-delivered"></p>
+          <p class="note" id="note-delivered"></p>
+        </article>
+        <article class="metric">
+          <h2>Day value <small>agorot</small></h2>
+          <p class="figure" data-testid="summary-value"></p>
+          <p class="note" id="note-value"></p>
+        </article>
+      </section>
+
+      <div class="boards">
+        <section class="board board-couriers" aria-labelledby="couriers-title">
+          <header class="board-head">
+            <h2 id="couriers-title">Couriers</h2>
+            <ul class="fleet" id="fleet" aria-label="Couriers by status"></ul>
+          </header>
+          <div class="columns courier-grid" aria-hidden="true">
+            <span>Courier</span><span>Status</span><span>Load</span><span>Route</span>
+          </div>
+          <div class="rows" data-testid="couriers"></div>
+          <p class="empty" id="couriers-empty" hidden>No couriers are registered.</p>
+        </section>
+
+        <section class="board board-orders" aria-labelledby="orders-title">
+          <header class="board-head">
+            <h2 id="orders-title">Orders</h2>
+            <label class="filter">
+              <span>Status</span>
+              <select data-testid="orders-status">
+                <option value="">All orders</option>
+                <option value="placed">Placed</option>
+                <option value="dispatched">Dispatched</option>
+                <option value="picked_up">Picked up</option>
+                <option value="delivered">Delivered</option>
+              </select>
+            </label>
+          </header>
+          <div class="columns order-grid" aria-hidden="true">
+            <span>Order</span><span>Status</span><span>Courier</span><span>Price</span><span>Promised</span>
+          </div>
+          <div class="rows" data-testid="orders"></div>
+          <p class="empty" id="orders-empty" hidden></p>
+          <p class="board-foot" id="orders-more" hidden>Showing the first 50 orders.</p>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

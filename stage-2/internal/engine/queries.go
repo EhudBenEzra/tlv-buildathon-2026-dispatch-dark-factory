@@ -37,8 +37,38 @@ func (e *Engine) query(token string, view func(caller) (any, *Error)) Response {
 	return resp
 }
 
-// GetOrder handles GET /orders/{order_id}.
-func (e *Engine) GetOrder(token, id string) Response {
+// asOf reads the as_of parameter: the time of the day at which a read wants to
+// see the day, from 0 to the highest accepted at, which is also the default.
+func (e *Engine) asOf(q url.Values, badQuery *Error) (int64, *Error) {
+	if badQuery != nil {
+		return 0, badQuery
+	}
+	values, given := q["as_of"]
+	if !given {
+		return e.st.at, nil
+	}
+	if len(values) == 1 {
+		if t, ok := parseDigits(values[0]); ok && t <= e.st.at {
+			return t, nil
+		}
+	}
+	return 0, Invalid("as_of must be a time from 0 to the highest accepted at")
+}
+
+// parseDigits reads a non-negative integer written with digits only.
+func parseDigits(s string) (int64, bool) {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil
+}
+
+// GetOrder handles GET /orders/{order_id}. badQuery reports a query string that
+// could not be parsed.
+func (e *Engine) GetOrder(token, id string, q url.Values, badQuery *Error) Response {
 	return e.query(token, func(who caller) (any, *Error) {
 		if who.role != roleCustomer && who.role != roleOps {
 			return nil, errForbidden
@@ -47,7 +77,14 @@ func (e *Engine) GetOrder(token, id string) Response {
 		if !ok || who.role == roleCustomer && e.st.world.Orders[i].CustomerID != who.id {
 			return nil, NotFound("no such order")
 		}
-		return e.st.orderView(i), nil
+		t, fail := e.asOf(q, badQuery)
+		if fail != nil {
+			return nil, fail
+		}
+		if e.st.world.Orders[i].PlacedAt > t {
+			return nil, NotFound("the order had not been placed at that time")
+		}
+		return e.st.orderView(i, t), nil
 	})
 }
 
@@ -62,6 +99,25 @@ func (e *Engine) GetCourier(token, id string) Response {
 			return nil, NotFound("no such courier")
 		}
 		return e.st.courierView(i), nil
+	})
+}
+
+type courierList struct {
+	Couriers []CourierView `json:"couriers"`
+}
+
+// ListCouriers handles GET /couriers.
+func (e *Engine) ListCouriers(token string) Response {
+	return e.query(token, func(who caller) (any, *Error) {
+		if who.role != roleOps {
+			return nil, errForbidden
+		}
+		// Couriers are kept in courier_id order.
+		result := courierList{Couriers: make([]CourierView, len(e.st.world.Couriers))}
+		for i := range result.Couriers {
+			result.Couriers[i] = e.st.courierView(i)
+		}
+		return result, nil
 	})
 }
 
@@ -91,19 +147,14 @@ func page(q url.Values, position func(id string) (int, bool)) (start, limit int,
 
 func parseLimit(values []string) (int, *Error) {
 	fail := Invalid("limit must be an integer from 1 to 200")
-	if len(values) != 1 || values[0] == "" {
+	if len(values) != 1 {
 		return 0, fail
 	}
-	for _, r := range values[0] {
-		if r < '0' || r > '9' {
-			return 0, fail
-		}
-	}
-	n, err := strconv.Atoi(values[0])
-	if err != nil || n < 1 || n > maxLimit {
+	n, ok := parseDigits(values[0])
+	if !ok || n < 1 || n > maxLimit {
 		return 0, fail
 	}
-	return n, nil
+	return int(n), nil
 }
 
 type orderList struct {
@@ -152,7 +203,7 @@ func (e *Engine) ListOrders(token string, q url.Values, badQuery *Error) Respons
 					result.HasMore = true
 					break
 				}
-				result.Orders = append(result.Orders, e.st.orderView(i))
+				result.Orders = append(result.Orders, e.st.orderView(i, e.st.at))
 			}
 			return result, nil
 		}
@@ -164,7 +215,7 @@ func (e *Engine) ListOrders(token string, q url.Values, badQuery *Error) Respons
 				result.HasMore = true
 				break
 			}
-			result.Orders = append(result.Orders, e.st.orderView(i))
+			result.Orders = append(result.Orders, e.st.orderView(i, e.st.at))
 		}
 		return result, nil
 	})
@@ -210,23 +261,40 @@ type SummaryView struct {
 	PlatformTotal   int64 `json:"platform_total"`
 }
 
+// summary works out the day as it stood at time t.
+func (st *state) summary(t int64) SummaryView {
+	v := SummaryView{At: t}
+	orders := st.world.Orders
+	// Orders are in the order they were placed.
+	for i := 0; i < len(orders) && orders[i].PlacedAt <= t; i++ {
+		v.Accepted++
+		if value, ok := orders[i].Value(t); ok {
+			v.Value += value
+		}
+	}
+	// The ledger is in the order of delivery.
+	for _, entry := range st.ledger {
+		if !orders[st.orders[entry.OrderID]].DeliveredBy(t) {
+			break
+		}
+		v.Delivered++
+		v.RestaurantTotal += entry.Restaurant
+		v.CourierTotal += entry.Courier
+		v.PlatformTotal += entry.Platform
+	}
+	return v
+}
+
 // Summary handles GET /summary.
-func (e *Engine) Summary(token string) Response {
+func (e *Engine) Summary(token string, q url.Values, badQuery *Error) Response {
 	return e.query(token, func(who caller) (any, *Error) {
 		if who.role != roleOps {
 			return nil, errForbidden
 		}
-		v := SummaryView{At: e.st.at, Accepted: len(e.st.world.Orders), Delivered: len(e.st.ledger)}
-		for i := range e.st.world.Orders {
-			if value, ok := e.st.world.Orders[i].Value(e.st.at); ok {
-				v.Value += value
-			}
+		t, fail := e.asOf(q, badQuery)
+		if fail != nil {
+			return nil, fail
 		}
-		for _, entry := range e.st.ledger {
-			v.RestaurantTotal += entry.Restaurant
-			v.CourierTotal += entry.Courier
-			v.PlatformTotal += entry.Platform
-		}
-		return v, nil
+		return e.st.summary(t), nil
 	})
 }

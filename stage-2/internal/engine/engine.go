@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 
 	"dispatch/internal/journal"
@@ -19,7 +20,7 @@ type Engine struct {
 	st      *state
 	policy  model.Policy
 	journal *journal.Journal // nil for an engine that lives in memory only
-	shadow  [][]int          // queues as last journalled
+	shadow  [][]model.Stop   // plans as last journalled
 }
 
 // Open recovers the service from dir, creating an empty one on first start.
@@ -74,9 +75,9 @@ func (e *Engine) Close() error {
 // not yet shared.
 func (e *Engine) install(st *state) {
 	e.st = st
-	e.shadow = make([][]int, len(st.world.Plan.Queues))
+	e.shadow = make([][]model.Stop, len(st.world.Plan.Queues))
 	for i, q := range st.world.Plan.Queues {
-		e.shadow[i] = append([]int(nil), q...)
+		e.shadow[i] = slices.Clone(q)
 	}
 }
 
@@ -102,7 +103,7 @@ func (e *Engine) persist(ch *changes, reply *idemRecord) {
 	var rec record
 	var dirty []int
 	for i, q := range w.Plan.Queues {
-		if !equalQueue(q, e.shadow[i]) {
+		if !slices.Equal(q, e.shadow[i]) {
 			e.shadow[i] = append(e.shadow[i][:0], q...)
 			dirty = append(dirty, i)
 		}
@@ -128,22 +129,11 @@ func (e *Engine) persist(ch *changes, reply *idemRecord) {
 	}
 	rec.Deadhead = w.Plan.Stats.Deadhead
 	rec.Pressure = w.Plan.Stats.Pressure
+	rec.Sharing = w.Plan.Stats.Sharing
 	frame, err := encodeFrame(frameRecord, &rec)
 	if err != nil {
 		// The state has changed and cannot be recorded; recover from disk.
 		log.Fatalf("engine: encode record: %v", err)
 	}
 	e.journal.Append(frame)
-}
-
-func equalQueue(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

@@ -681,8 +681,10 @@ func TestExportImport(t *testing.T) {
 	i := strings.Index(exported.raw, `"state":"`) + 40
 	flipped[i] = map[bool]byte{true: 'B', false: 'A'}[flipped[i] == 'A']
 	for _, bad := range []string{``, `{}`, `[]`, `{"state":"x"}`, tampered, string(flipped),
-		strings.Replace(exported.raw, `"version":2`, `"version":3`, 1),
-		strings.Replace(exported.raw, `"version":2`, `"version":2,"extra":1`, 1)} {
+		strings.Replace(exported.raw, `"version":3`, `"version":4`, 1),
+		// The state of this service is not that of the stage 1 service.
+		strings.Replace(exported.raw, `"version":3`, `"version":2`, 1),
+		strings.Replace(exported.raw, `"version":3`, `"version":3,"extra":1`, 1)} {
 		expect(t, target.do("POST", "/_test/import", "", "", bad), 422, "validation_failed")
 		check()
 	}

@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/url"
 	"runtime"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -44,6 +46,7 @@ func (r *Result) add(x Result) {
 	r.Delivered += x.Delivered
 	r.OnTime += x.OnTime
 	r.Lost += x.Lost
+	r.Shared += x.Shared
 	r.Requests += x.Requests
 	r.MaxCall = max(r.MaxCall, x.MaxCall)
 	r.TotalCall += x.TotalCall
@@ -99,10 +102,22 @@ func Compare(scenarios []Scenario, seeds []uint64, ours func() model.Policy) ([]
 	return rows, nil
 }
 
+// capacities describes the courier capacities of a scenario.
+func (s Scenario) capacities() string {
+	switch len(s.Seats) {
+	case 0:
+		return "1"
+	case 1:
+		return strconv.Itoa(s.Seats[0])
+	default:
+		return fmt.Sprintf("%d-%d", slices.Min(s.Seats), slices.Max(s.Seats))
+	}
+}
+
 // Print writes the comparison as a Markdown table.
 func Print(w io.Writer, rows []Row) {
-	fmt.Fprintln(w, "| scenario | couriers / orders | seeds | section 12 value (% of offered) | planner value (% of offered) | gap closed | worst seed | accepted base→ours | on time base→ours | lost base→ours | mean / max call |")
-	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|---|")
+	fmt.Fprintln(w, "| scenario | couriers / orders | capacity | seeds | starting policy value (% of offered) | planner value (% of offered) | gap closed | worst seed | accepted base→ours | on time base→ours | lost base→ours | shared deliveries base→ours | mean / max call |")
+	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 	var gaps float64
 	for _, r := range rows {
 		b, o := r.Base, r.Ours
@@ -110,9 +125,10 @@ func Print(w io.Writer, rows []Row) {
 			return fmt.Sprintf("%d (%.1f%%)", x.Value/int64(r.Seeds), 100*float64(x.Value)/float64(x.Offered))
 		}
 		gaps += Gap(b, o)
-		fmt.Fprintf(w, "| %s | %d / %d | %d | %s | %s | %+.1f%% | %+.1f%% | %d→%d | %d→%d | %d→%d | %s / %s |\n",
-			r.Scenario.Name, r.Scenario.Couriers, r.Scenario.Orders, r.Seeds, share(b), share(o),
-			100*Gap(b, o), 100*r.WorstSeedGap, b.Accepted/r.Seeds, o.Accepted/r.Seeds, b.OnTime/r.Seeds, o.OnTime/r.Seeds, b.Lost/r.Seeds, o.Lost/r.Seeds,
+		fmt.Fprintf(w, "| %s | %d / %d | %s | %d | %s | %s | %+.1f%% | %+.1f%% | %d→%d | %d→%d | %d→%d | %d→%d | %s / %s |\n",
+			r.Scenario.Name, r.Scenario.Couriers, r.Scenario.Orders, r.Scenario.capacities(), r.Seeds, share(b), share(o),
+			100*Gap(b, o), 100*r.WorstSeedGap, b.Accepted/r.Seeds, o.Accepted/r.Seeds, b.OnTime/r.Seeds, o.OnTime/r.Seeds,
+			b.Lost/r.Seeds, o.Lost/r.Seeds, b.Shared/r.Seeds, o.Shared/r.Seeds,
 			(o.TotalCall / time.Duration(max(o.Requests, 1))).Round(time.Microsecond), o.MaxCall.Round(100*time.Microsecond))
 	}
 	fmt.Fprintf(w, "\nMean gap closed over scenarios: %+.2f%%\n", 100*gaps/float64(len(rows)))
