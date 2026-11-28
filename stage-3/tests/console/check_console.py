@@ -49,14 +49,22 @@ class Service:
         return data
 
 
-def seed(service, couriers, restaurants, orders, ids=(), horizon=3000):
-    """A world with couriers of every capacity and a day part of the way along."""
+# Shifts of the seeded couriers in turn: none, ordinary ones, and the longest.
+SHIFTS = [None, {"start": 0, "end": 28800}, {"start": 3600, "end": 86400}, None,
+          {"start": 86400, "end": 90000}, {"start": 0, "end": 9007199254740991},
+          {"start": 9007199254740990, "end": 9007199254740991}]
+
+
+def seed(service, couriers, restaurants, orders, ids=(), horizon=3000, shifts=SHIFTS):
+    """A world with couriers of every capacity and shift and a day part of the way along."""
     names = list(ids) + [f"c{i:03d}" for i in range(couriers - len(ids))]
     world = {
         "restaurants": [{"restaurant_id": f"r{i}", "location": {"x": 20 + (i * 7) % 40, "y": 20 + (i * 11) % 40},
                          "prep_seconds": 300} for i in range(restaurants)],
         "couriers": [{"courier_id": n, "token": f"tok{i}", "capacity": 1 + i % 4,
-                      "location": {"x": 20 + (i * 13) % 40, "y": 20 + (i * 5) % 40}} for i, n in enumerate(names)],
+                      "location": {"x": 20 + (i * 13) % 40, "y": 20 + (i * 5) % 40},
+                      **({"shift": shifts[i % len(shifts)]} if shifts and shifts[i % len(shifts)] else {})}
+                     for i, n in enumerate(names)],
         "customers": [{"customer_id": "u1", "token": "customer-token"}],
         "ops_token": OPS,
     }
@@ -112,12 +120,14 @@ def check_day(page, service, status=""):
     shown = tid(page, "couriers").evaluate("""c => [...c.children].map(row => {
         const part = (s) => [...row.querySelectorAll('[data-testid]')]
             .find(e => e.dataset.testid === row.dataset.testid + '-' + s).textContent;
-        return [part('status'), part('load'), part('route')];
+        return [part('status'), part('load'), part('route'), part('shift')];
     })""")
-    for courier, (state, load, route) in zip(couriers, shown):
+    for courier, (state, load, route, shift) in zip(couriers, shown):
         want = " > ".join(f"{s['action']} {s['order_id']}" for s in courier["route"])
-        assert [state, load, route] == [courier["status"], f"{len(courier['order_ids'])}/{courier['capacity']}", want], (
-            courier, state, load, route)
+        hours = f"{courier['shift']['start']}-{courier['shift']['end']}" if courier["shift"] else ""
+        assert [state, load, route, shift] == [
+            courier["status"], f"{len(courier['order_ids'])}/{courier['capacity']}", want, hours], (
+            courier, state, load, route, shift)
     check_orders(page, service, status)
 
 
@@ -187,6 +197,7 @@ MEASURE = """() => {
   for (const n of all('.order-grid.row > .badge, .courier-grid.row > .badge, .price, .promised, .load-text, .stop')) {
     if (lines(n) > 1) note('cell broken', n);
   }
+  for (const n of shownOnly(all('.shift'))) { if (lines(n) > 1) note('shift broken', n); if (clipped(n)) note('shift clipped', n); }
   for (const n of shownOnly(all('.columns > span'))) { if (clipped(n) || lines(n) > 1) note('header overflows', n); }
   for (const n of all('.row, .board-head, .metric')) { if (clipped(n)) note('content overflows', n); }
   for (const row of all('.row')) {
@@ -481,6 +492,9 @@ def main():
             expect(tid(page, "courier-c000-load")).to_have_text("0/1")
             expect(tid(page, "courier-c000-route")).to_have_text("")
             expect(tid(page, "courier-c000-route")).to_be_visible()
+            expect(tid(page, "courier-c000-shift")).to_have_text("")
+            expect(tid(page, "courier-c001-shift")).to_have_text("0-28800")
+            expect(tid(page, "courier-c002-shift")).to_have_text("3600-86400")
             expect(tid(page, "orders").locator(":scope > *")).to_have_count(0)
             expect(page.locator("#orders-empty")).to_be_visible()
             check_day(page, service)

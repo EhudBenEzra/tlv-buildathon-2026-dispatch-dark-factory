@@ -211,6 +211,12 @@
     load.append(pips);
     row.append(load);
 
+    const hours = courier.shift ? `${courier.shift.start}-${courier.shift.end}` : '';
+    const shift = tagged(element('span', 'shift', hours), `courier-${id}-shift`);
+    // Times too long for their column take a line of their own.
+    row.classList.toggle('long-shift', hours.length > 13);
+    row.append(shift);
+
     const route = tagged(element('span', 'route'), `courier-${id}-route`);
     courier.route.forEach((stop, i) => {
       if (i > 0) route.append(element('span', 'then', ' > '));

@@ -389,7 +389,11 @@ func (p *Planner) placeIn(ci, oi int, best *placement) {
 				}
 			}
 			// Carry the order past the next stop of the plan.
-			if j == n || !p.step(c, &w, c.seq[j]) || w.t > latest {
+			if j == n || !p.step(c, &w, c.seq[j]) {
+				break
+			}
+			// Not even straight from here would the order arrive in time.
+			if w.t+fastest*model.Blocks(w.pos, o.Dropoff) > o.PromisedBy+model.LateWindow {
 				break
 			}
 		}
