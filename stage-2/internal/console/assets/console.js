@@ -17,6 +17,8 @@
     progress: byId('progress'),
     welcome: byId('welcome'),
     day: byId('day'),
+    summary: byId('summary'),
+    couriersBoard: byId('couriers-board'),
     fleet: byId('fleet'),
     couriers: byTestId('couriers'),
     couriersEmpty: byId('couriers-empty'),
@@ -30,6 +32,8 @@
     idle: 'Idle', to_pickup: 'To pickup', to_dropoff: 'To drop-off',
     placed: 'placed', dispatched: 'dispatched', picked_up: 'picked up', delivered: 'delivered',
   };
+
+  const ordersHint = ui.ordersEmpty.textContent;
 
   // The token last opened, null while there is none that may show the day.
   let token = null;
@@ -76,8 +80,7 @@
       renderSummary(summary);
       renderCouriers(fleet.couriers);
       renderOrders(list, status);
-      shown = true;
-      ui.day.hidden = false;
+      setShown(true);
       ui.welcome.hidden = true;
       ui.tokenError.hidden = true;
       ui.failure.hidden = true;
@@ -115,24 +118,34 @@
       ? `${reason} What you see is the day as last read.`
       : `${reason} Choose Open to try again.`;
     ui.failure.hidden = false;
-    if (!shown) ui.welcome.hidden = false;
-    // A list emptied for a new filter says why it stays empty.
-    if (shown && ui.orders.childElementCount === 0) {
+    if (!shown) {
+      clearDay();
+      ui.welcome.hidden = false;
+    } else if (ui.orders.childElementCount === 0) {
+      // A list emptied for a new filter says why it stays empty.
       ui.ordersEmpty.textContent = 'The orders could not be read.';
       ui.ordersEmpty.hidden = false;
     }
   }
 
+  // Without a day only the choice of orders to list is on the page.
+  function setShown(value) {
+    shown = value;
+    document.body.classList.toggle('closed', !value);
+    ui.summary.hidden = !value;
+    ui.couriersBoard.hidden = !value;
+  }
+
   function clearDay() {
-    shown = false;
-    ui.day.hidden = true;
+    setShown(false);
     for (const field of ['at', 'accepted', 'delivered', 'value']) byTestId(`summary-${field}`).textContent = '';
     for (const note of ui.day.querySelectorAll('.note')) note.textContent = '';
     ui.fleet.replaceChildren();
     ui.couriers.replaceChildren();
     ui.orders.replaceChildren();
     ui.couriersEmpty.hidden = true;
-    ui.ordersEmpty.hidden = true;
+    ui.ordersEmpty.textContent = ordersHint;
+    ui.ordersEmpty.hidden = false;
     ui.ordersMore.hidden = true;
   }
 
@@ -154,7 +167,7 @@
     const pad = (n) => String(n).padStart(2, '0');
     const days = Math.floor(seconds / 86400);
     const text = `${pad(Math.floor(seconds / 3600) % 24)}:${pad(Math.floor(seconds / 60) % 60)}`;
-    return days > 0 ? `day ${days + 1}, ${text}` : text;
+    return days > 0 ? `+${days}d ${text}` : text;
   };
 
   const shekels = (agorot) => (agorot < 0 ? '−₪' : '₪') +
@@ -168,7 +181,9 @@
 
   function renderSummary(summary) {
     for (const field of ['at', 'accepted', 'delivered', 'value']) {
-      byTestId(`summary-${field}`).textContent = String(summary[field]);
+      const figure = byTestId(`summary-${field}`);
+      figure.textContent = String(summary[field]);
+      figure.classList.toggle('long', figure.textContent.length > 10);
     }
     byId('note-at').textContent = elapsed(summary.at);
     const open = summary.accepted - summary.delivered;

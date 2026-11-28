@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/console/console.css">
   <script src="/console/console.js" defer></script>
 </head>
-<body>
+<body class="closed">
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"></span>
@@ -45,8 +45,8 @@
       <p>Enter the ops token and choose <b>Open</b> to read the summary, every courier and the orders.</p>
     </section>
 
-    <div id="day" hidden>
-      <section class="summary" aria-label="Summary of the day">
+    <div id="day">
+      <section class="summary" id="summary" aria-label="Summary of the day" hidden>
         <article class="metric">
           <h2>Time of day</h2>
           <p class="figure" data-testid="summary-at"></p>
@@ -70,7 +70,7 @@
       </section>
 
       <div class="boards">
-        <section class="board board-couriers" aria-labelledby="couriers-title">
+        <section class="board board-couriers" id="couriers-board" aria-labelledby="couriers-title" hidden>
           <header class="board-head">
             <h2 id="couriers-title">Couriers</h2>
             <ul class="fleet" id="fleet" aria-label="Couriers by status"></ul>
@@ -97,10 +97,10 @@
             </label>
           </header>
           <div class="columns order-grid" aria-hidden="true">
-            <span>Order</span><span>Status</span><span>Courier</span><span>Price</span><span>Promised</span>
+            <span>Order</span><span>Status</span><span>Courier</span><span>Price</span><span title="Promised by">Due</span>
           </div>
           <div class="rows" data-testid="orders"></div>
-          <p class="empty" id="orders-empty" hidden></p>
+          <p class="empty" id="orders-empty">Orders appear here once the day is open. You can choose which ones beforehand.</p>
           <p class="board-foot" id="orders-more" hidden>Showing the first 50 orders.</p>
         </section>
       </div>
