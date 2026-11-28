@@ -161,8 +161,16 @@ type exportDocument struct {
 	State   string `json:"state"`
 }
 
-func digest(data string) string {
-	sum := sha256.Sum256([]byte(exportFormat + "\n" + data))
+// digest binds the state to the format and version it is labelled with, so that a
+// document cannot be passed off as one of another version. The stage 1 service
+// wrote its documents before there was a second version to tell apart: their
+// digest covers the format alone.
+func digest(version int, data string) string {
+	bound := exportFormat + "\n"
+	if version != stage1Version {
+		bound += strconv.Itoa(version) + "\n"
+	}
+	sum := sha256.Sum256([]byte(bound + data))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -186,7 +194,7 @@ func (e *Engine) Export() Response {
 		return internalError("encode export", err)
 	}
 	data := base64.StdEncoding.EncodeToString(buf.Bytes())
-	resp := jsonResponse(http.StatusOK, exportDocument{exportFormat, exportVersion, digest(data), data})
+	resp := jsonResponse(http.StatusOK, exportDocument{exportFormat, exportVersion, digest(exportVersion, data), data})
 	e.wait(seq)
 	return resp
 }
@@ -211,7 +219,11 @@ func decodeExport(fields map[string]any) (*snapshot, error) {
 	if len(fields) != 4 || format != exportFormat || !current && !previous {
 		return nil, errors.New("unrecognised envelope")
 	}
-	if sum != digest(data) {
+	labelled := exportVersion
+	if previous {
+		labelled = stage1Version
+	}
+	if sum != digest(labelled, data) {
 		return nil, errors.New("digest mismatch")
 	}
 	raw, err := base64.StdEncoding.DecodeString(data)

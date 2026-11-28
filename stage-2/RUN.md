@@ -74,9 +74,9 @@ current state.
 
 **Export** is a JSON envelope around the compressed state, with a SHA-256 digest. The state
 is one opaque string, so a client may re-serialise the document; anything else that differs
-from what a service produced is refused. Version 3 is this service's; version 2, the stage 1
-document, is converted on import: each courier gets capacity 1, its order becomes its route,
-and stored responses are kept byte for byte.
+from what a service produced is refused. Version 3 is this service's, and its digest covers
+the version label too; version 2, the stage 1 document, is converted on import: each courier
+gets capacity 1, its order becomes its route, and stored responses are kept byte for byte.
 
 **Exact storage.** An `Idempotency-Key` is a raw header value that need not be UTF-8, so it
 is stored as bytes. Strings in request bodies must be Unicode text: invalid UTF-8, or an
@@ -99,7 +99,9 @@ orders will earn minus the price of the courier time it uses.
   empty courier waits until it must leave.
 
 The work per request is bounded by counting evaluated stops, not by a timer, so decisions
-are reproducible after a restart or an import.
+are reproducible after a restart or an import. The bounds also set how long a request holds
+the engine: even with every plan full, a tick takes a few milliseconds, so 50 queued ticks
+stay well inside the one-second limit.
 
 ## Tests and tools
 
