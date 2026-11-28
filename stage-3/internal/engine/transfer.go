@@ -14,6 +14,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 
 	"dispatch/internal/model"
 )
@@ -186,13 +187,41 @@ func digest(version int, data string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// exportCache is the latest export document made.
+type exportCache struct {
+	sync.Mutex
+	response Response // zero until there is one
+	version  uint64   // of the state it holds
+	seq      uint64   // journal position it depends on
+}
+
 // Export handles GET /_test/export.
+//
+// Encoding the whole state takes tens of milliseconds of a processor, and many
+// exports can be in flight at once. So one document is made at a time, and it
+// answers every export it can: each that arrived while the state was no newer
+// than the one it holds.
 func (e *Engine) Export() Response {
-	// Only the copy needs the lock; encoding happens outside it.
-	snap, seq := func() (*snapshot, uint64) {
+	resp, seq := e.document(e.version.Load())
+	e.wait(seq)
+	return resp
+}
+
+// document returns the export of the state as it was at some moment from the one
+// at which its version was oldest until now, and the journal position that the
+// document depends on.
+func (e *Engine) document(oldest uint64) (Response, uint64) {
+	c := &e.exports
+	c.Lock()
+	defer c.Unlock()
+	if c.response.Status != 0 && c.version >= oldest {
+		return c.response, c.seq
+	}
+	// Only the copy needs the state's lock; encoding happens outside it.
+	snap, version, seq := func() (*snapshot, uint64, uint64) {
 		e.mu.RLock()
 		defer e.mu.RUnlock()
-		return e.st.snapshot(), e.seq()
+		return e.st.snapshot(), e.version.Load(), e.seq()
 	}()
 	var buf bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
@@ -203,12 +232,12 @@ func (e *Engine) Export() Response {
 		err = zw.Close()
 	}
 	if err != nil {
-		return internalError("encode export", err)
+		return internalError("encode export", err), seq
 	}
 	data := base64.StdEncoding.EncodeToString(buf.Bytes())
-	resp := jsonResponse(http.StatusOK, exportDocument{exportFormat, exportVersion, digest(exportVersion, data), data})
-	e.wait(seq)
-	return resp
+	c.response = jsonResponse(http.StatusOK, exportDocument{exportFormat, exportVersion, digest(exportVersion, data), data})
+	c.version, c.seq = version, seq
+	return c.response, seq
 }
 
 // Import handles POST /_test/import. fields is the parsed top level object of the

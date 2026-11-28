@@ -5,6 +5,7 @@ import (
 	"log"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"dispatch/internal/journal"
 	"dispatch/internal/model"
@@ -21,6 +22,9 @@ type Engine struct {
 	policy  model.Policy
 	journal *journal.Journal // nil for an engine that lives in memory only
 	shadow  [][]model.Stop   // plans as last journalled
+	// version counts the changes of the state. It rises under the write lock.
+	version atomic.Uint64
+	exports exportCache
 }
 
 // Open recovers the service from dir, creating an empty one on first start.
@@ -75,6 +79,7 @@ func (e *Engine) Close() error {
 // not yet shared.
 func (e *Engine) install(st *state) {
 	e.st = st
+	e.version.Add(1)
 	e.shadow = make([][]model.Stop, len(st.world.Plan.Queues))
 	for i, q := range st.world.Plan.Queues {
 		e.shadow[i] = slices.Clone(q)
@@ -98,6 +103,7 @@ func (e *Engine) wait(seq uint64) {
 
 // persist journals the effects of a request. The write lock must be held.
 func (e *Engine) persist(ch *changes, reply *idemRecord) {
+	e.version.Add(1)
 	st := e.st
 	w := &st.world
 	var rec record

@@ -87,7 +87,8 @@ order the deliveries were reported.
 
 **Export** is a JSON envelope around the compressed state, with a SHA-256 digest. The state
 is one opaque string, so a client may re-serialise the document; anything else that differs
-from what a service produced is refused. Version 4 is this service's. Versions 2 and 3, the
+from what a service produced is refused. Exports in flight together share one encoding, since
+a hundred requests for the same state need it only once. Version 4 is this service's. Versions 2 and 3, the
 documents of stages 1 and 2, are converted on import: a stage 1 courier gets capacity 1 and
 its order becomes its route; every courier's last report is the latest pickup or delivery on
 record for it; stored responses are kept byte for byte.
