@@ -54,7 +54,10 @@ type Params struct {
 
 	Lead int64 // seconds a courier leaves ahead of the last on-time moment
 
-	// Work limits of one call, in stops evaluated while re-planning.
+	// Work limits of one call, in stops evaluated while re-planning. They are
+	// what bounds the time a call holds the engine: requests queue behind one
+	// another, so 50 ticks in flight against a full backlog must fit in the
+	// second each has.
 	TickWork  int
 	EventWork int
 
@@ -82,7 +85,7 @@ func Default() Params {
 		EndWeight:    1.0,
 		EndNearest:   12,
 		Lead:         400,
-		TickWork:     600_000,
+		TickWork:     120_000,
 		EventWork:    20_000,
 		InitDeadhead: 1200,
 		InitSharing:  0.5,
