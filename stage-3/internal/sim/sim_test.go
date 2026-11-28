@@ -1,0 +1,165 @@
+package sim_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"testing"
+
+	"dispatch/internal/engine"
+	"dispatch/internal/model"
+	"dispatch/internal/planner"
+	"dispatch/internal/sim"
+)
+
+func ours() model.Policy { return planner.New(planner.Default()) }
+
+// TestRulesAndBaseline plays small days of unlike shapes. Run checks the dispatch
+// rules after every response; over the days of each shape the planner must also
+// not end behind the starting policy of the specification. Single days of very small
+// fleets are noisy, so the comparison needs a handful of them.
+func TestRulesAndBaseline(t *testing.T) {
+	var scenarios []sim.Scenario
+	for _, s := range append(sim.Scenarios(), sim.Holdout()...) {
+		if s.Orders <= 1500 {
+			scenarios = append(scenarios, s)
+		}
+	}
+	if testing.Short() {
+		scenarios = scenarios[:3]
+	}
+	rows, err := sim.Compare(scenarios, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, ours)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if gap := sim.Gap(r.Base, r.Ours); gap < 0 {
+			t.Errorf("%s: planner %d is behind the baseline %d", r.Scenario.Name, r.Ours.Value, r.Base.Value)
+		}
+	}
+}
+
+func TestDeterministic(t *testing.T) {
+	day := sim.Scenarios()[1].Generate(7)
+	first, err := sim.Run(day, ours())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := sim.Run(day, ours())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Value != second.Value || first.Accepted != second.Accepted || first.Requests != second.Requests {
+		t.Fatalf("two runs of one day differ: %+v %+v", first, second)
+	}
+}
+
+// interrupted is a persistent service that, in the middle of the day, keeps
+// being restarted from its journal or moved to a fresh instance by export and
+// import.
+type interrupted struct {
+	*engine.Engine
+	t     *testing.T
+	dir   string
+	calls int
+}
+
+func (s *interrupted) open() {
+	e, err := engine.Open(s.dir, ours())
+	if err != nil {
+		s.t.Fatalf("after %d calls: %v", s.calls, err)
+	}
+	s.Engine = e
+}
+
+func (s *interrupted) disturb() {
+	s.calls++
+	switch {
+	case s.calls%97 == 0:
+		if err := s.Close(); err != nil {
+			s.t.Fatal(err)
+		}
+		s.open()
+	case s.calls%131 == 0:
+		var doc map[string]any
+		dec := json.NewDecoder(bytes.NewReader(s.Export().Body))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
+			s.t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			s.t.Fatal(err)
+		}
+		s.dir = s.t.TempDir()
+		s.open()
+		if r := s.Import(doc); r.Status != 204 {
+			s.t.Fatalf("import after %d calls: %s", s.calls, r.Body)
+		}
+	}
+}
+
+func (s *interrupted) PlaceOrder(c engine.Call, b engine.PlaceOrderBody, e *engine.Error) engine.Response {
+	s.disturb()
+	return s.Engine.PlaceOrder(c, b, e)
+}
+
+func (s *interrupted) Report(c engine.Call, id string, b engine.ReportBody, e *engine.Error) engine.Response {
+	s.disturb()
+	return s.Engine.Report(c, id, b, e)
+}
+
+func (s *interrupted) Tick(c engine.Call, b engine.TickBody, e *engine.Error) engine.Response {
+	s.disturb()
+	return s.Engine.Tick(c, b, e)
+}
+
+// TestRestartsAndImportsDoNotChangeDecisions plays a busy day twice, once
+// undisturbed, and expects the same outcome.
+func TestRestartsAndImportsDoNotChangeDecisions(t *testing.T) {
+	var day sim.Day
+	for _, s := range sim.Holdout() {
+		if s.Name == "short-hops" {
+			s.Orders = 900
+			s.Day = 3 * 3600
+			day = s.Generate(5)
+		}
+	}
+	want, err := sim.Run(day, ours())
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &interrupted{t: t, dir: t.TempDir()}
+	service.open()
+	got, err := sim.RunOn(day, service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got.Value != want.Value || got.Accepted != want.Accepted || got.Delivered != want.Delivered || got.OnTime != want.OnTime {
+		t.Fatalf("disturbed day: %+v\nundisturbed: %+v", got, want)
+	}
+	if want.Accepted == want.Orders {
+		t.Fatal("the day was meant to be busy enough for refusals")
+	}
+}
+
+// BenchmarkFullDay plays the largest day the service must handle.
+func BenchmarkFullDay(b *testing.B) {
+	var day sim.Day
+	for _, s := range sim.Scenarios() {
+		if s.Name == "full-local" {
+			day = s.Generate(1)
+		}
+	}
+	var slowest int64
+	for b.Loop() {
+		r, err := sim.Run(day, ours())
+		if err != nil {
+			b.Fatal(err)
+		}
+		slowest = max(slowest, r.MaxCall.Microseconds())
+		b.ReportMetric(float64(r.TotalCall.Microseconds())/float64(r.Requests), "us/request")
+	}
+	b.ReportMetric(float64(slowest), "slowest-us")
+}
