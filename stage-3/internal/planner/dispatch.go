@@ -121,7 +121,7 @@ func (p *Planner) relocate() {
 			c.seq = without(c.seq, oi)
 			score, value, cost, ok := p.evaluate(c, c.seq)
 			if ok {
-				c.planned--
+				p.count(c, oi, -1)
 				c.score, c.value, c.cost = score, value, cost
 				if best, found := p.bestPlacement(oi, before.score-score+epsilon); found {
 					p.insert(oi, best)
@@ -159,7 +159,7 @@ func (p *Planner) resequence(ci int) {
 			before.seq = slices.Clone(c.seq)
 			c.seq = without(c.seq, oi)
 			if score, value, cost, ok := p.evaluate(c, c.seq); ok {
-				c.planned--
+				p.count(c, oi, -1)
 				c.score, c.value, c.cost = score, value, cost
 				best := placement{courier: model.NoIndex, delta: before.score - score + epsilon}
 				p.placeIn(ci, oi, &best)

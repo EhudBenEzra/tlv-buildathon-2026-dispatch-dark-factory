@@ -144,8 +144,10 @@ type Planner struct {
 	prefix   []walk
 	trial    []model.Stop
 	samples  []rated
-	pairs    map[int]uint8
-	steps    int64 // stops evaluated since the planner was built
+	marks    []uint8 // scratch value per order, all zero between uses
+	owner    []int32 // while loading, one more than the courier whose plan has the order
+	claimed  []int   // the orders that have an owner
+	steps    int64   // stops evaluated since the planner was built
 }
 
 // Steps is the number of stops the planner has evaluated since it was built: a
@@ -163,6 +165,7 @@ type courierPlan struct {
 	capacity int
 	held     int   // orders it holds
 	planned  int   // orders in the plan that it does not hold yet
+	timed    int   // how many of those are scheduled
 	end      int64 // when its shift ends, noEnd without one
 	onShift  bool  // it may be given orders now
 	over     bool  // its shift has ended
@@ -416,21 +419,20 @@ func (p *Planner) crowded(c *courierPlan, o *model.Order) bool {
 	if c.planned < limit {
 		return false
 	}
-	if c.planned >= p.p.MaxPlan {
+	if c.planned >= p.p.MaxPlan || !o.Scheduled && c.timed == 0 {
 		return true
 	}
-	near, scheduled := 0, o.Scheduled
+	near := 0
 	for _, s := range c.seq {
 		x := &p.w.Orders[s.Order]
 		if !s.Pickup || x.Status != model.Placed {
 			continue
 		}
-		scheduled = scheduled || x.Scheduled
 		if gap := x.ReadyAt - o.ReadyAt; gap <= p.p.Horizon && gap >= -p.p.Horizon {
 			near++
 		}
 	}
-	return !scheduled || near >= limit
+	return near >= limit
 }
 
 // rest walks the stops of the present plan from position j on. Once the courier is
@@ -464,8 +466,17 @@ func (p *Planner) insert(oi int, at placement) {
 	c := &p.couriers[at.courier]
 	c.seq = slices.Insert(c.seq, at.dropoff, model.Stop{Order: oi})
 	c.seq = slices.Insert(c.seq, at.pickup, model.Stop{Order: oi, Pickup: true})
-	c.planned++
+	p.count(c, oi, 1)
 	c.score, c.value, c.cost = at.score, at.value, at.cost
+}
+
+// count records that an order not yet dispatched joins a plan, or with -1 leaves
+// it.
+func (p *Planner) count(c *courierPlan, oi, by int) {
+	c.planned += by
+	if p.w.Orders[oi].Scheduled {
+		c.timed += by
+	}
 }
 
 func without(seq []model.Stop, oi int) []model.Stop {
@@ -488,7 +499,10 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 		p.couriers = make([]courierPlan, len(w.Couriers))
 	}
 	p.couriers = p.couriers[:len(w.Couriers)]
-	claimed := map[int]int{} // undispatched order to the first courier planning it
+	if missing := len(w.Orders) - len(p.marks); missing > 0 {
+		p.marks = append(p.marks, make([]uint8, missing)...)
+		p.owner = append(p.owner, make([]int32, len(p.marks)-len(p.owner))...)
+	}
 	var share float64
 	working := 0
 	for i := range p.couriers {
@@ -504,7 +518,7 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 		if len(courier.Route) > 0 && i != reporter {
 			c.at, c.lock = courier.LeftAt, 1
 		}
-		p.merge(c, i, claimed)
+		p.merge(c, i)
 		p.dropImpossible(c)
 		if p.working(courier, now) {
 			orders := c.held + c.planned
@@ -516,6 +530,11 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 	if working > 0 {
 		share /= float64(working)
 	}
+	// The claims of the plans on undispatched orders are done with.
+	for _, oi := range p.claimed {
+		p.owner[oi] = 0
+	}
+	p.claimed = p.claimed[:0]
 	scarcity := min(max((share-p.p.BusyFloor)/(p.p.BusyFull-p.p.BusyFloor), 0), 1)
 	// Demand statistics lag: while couriers stand free their time has little
 	// other use.
@@ -533,8 +552,9 @@ func (p *Planner) working(c *model.Courier, now int64) bool {
 }
 
 // merge builds the working plan of a courier: the stored plan, with the stops of
-// the route taking the places of the held stops in the route's order.
-func (p *Planner) merge(c *courierPlan, i int, claimed map[int]int) {
+// the route taking the places of the held stops in the route's order. An order
+// not dispatched stays with the first courier that plans it.
+func (p *Planner) merge(c *courierPlan, i int) {
 	courier := &p.w.Couriers[i]
 	route := courier.Route
 	next := 0
@@ -542,8 +562,11 @@ func (p *Planner) merge(c *courierPlan, i int, claimed map[int]int) {
 		o := &p.w.Orders[s.Order]
 		switch {
 		case o.Status == model.Placed:
-			if owner, taken := claimed[s.Order]; !taken || owner == i {
-				claimed[s.Order] = i
+			if p.owner[s.Order] == 0 {
+				p.owner[s.Order] = int32(i + 1)
+				p.claimed = append(p.claimed, s.Order)
+			}
+			if p.owner[s.Order] == int32(i+1) {
 				c.seq = append(c.seq, s)
 			}
 		case o.Courier == i && next < len(route) && slices.Contains(route, s):
@@ -563,27 +586,30 @@ func (p *Planner) merge(c *courierPlan, i int, claimed map[int]int) {
 func (p *Planner) dropImpossible(c *courierPlan) {
 	// How far each undispatched order is through "a pickup, then a drop-off".
 	const picked, whole, broken = 1, 2, 3
-	if p.pairs == nil {
-		p.pairs = map[int]uint8{}
-	}
-	clear(p.pairs)
 	for _, s := range c.seq {
 		if p.w.Orders[s.Order].Status != model.Placed {
 			continue
 		}
-		switch seen := p.pairs[s.Order]; {
+		switch seen := p.marks[s.Order]; {
 		case s.Pickup && seen == 0:
-			p.pairs[s.Order] = picked
+			p.marks[s.Order] = picked
 		case !s.Pickup && seen == picked:
-			p.pairs[s.Order] = whole
+			p.marks[s.Order] = whole
 		default:
-			p.pairs[s.Order] = broken
+			p.marks[s.Order] = broken
 		}
 	}
 	// A courier whose shift has ended can be given nothing more.
-	c.seq = slices.DeleteFunc(c.seq, func(s model.Stop) bool {
-		return p.w.Orders[s.Order].Status == model.Placed && (c.over || p.pairs[s.Order] != whole)
-	})
+	p.trial = p.trial[:0]
+	for _, s := range c.seq {
+		if p.w.Orders[s.Order].Status != model.Placed || !c.over && p.marks[s.Order] == whole {
+			p.trial = append(p.trial, s)
+		}
+	}
+	for _, s := range c.seq {
+		p.marks[s.Order] = 0
+	}
+	c.seq = append(c.seq[:0], p.trial...)
 	for {
 		w := c.start()
 		bad := -1
@@ -598,10 +624,10 @@ func (p *Planner) dropImpossible(c *courierPlan) {
 		}
 		c.seq = without(c.seq, bad)
 	}
-	c.planned = 0
+	c.planned, c.timed = 0, 0
 	for _, s := range c.seq {
 		if s.Pickup && p.w.Orders[s.Order].Status == model.Placed {
-			c.planned++
+			p.count(c, s.Order, 1)
 		}
 	}
 }
