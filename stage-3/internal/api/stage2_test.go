@@ -21,7 +21,7 @@ func TestCapacityInReset(t *testing.T) {
 	for _, good := range []string{`1`, `4`} {
 		s.reset(with(good))
 		if r := s.get("/couriers/c1", "ops"); r.raw != `{"courier_id":"c1","status":"idle","location":{"x":10,"y":10},`+
-			`"order_id":null,"delivered_count":0,"capacity":`+good+`,"order_ids":[],"route":[]}` {
+			`"order_id":null,"delivered_count":0,"capacity":`+good+`,"order_ids":[],"route":[],"shift":null}` {
 			t.Fatal(r.raw)
 		}
 		// A courier without a capacity has one.
@@ -47,7 +47,7 @@ func TestListCouriers(t *testing.T) {
 	for i, id := range []string{"c1", "c2"} {
 		listed := list[i].(map[string]any)
 		single := s.get("/couriers/"+id, "ops").body
-		if !reflect.DeepEqual(listed, single) || listed["courier_id"] != id || len(listed) != 8 {
+		if !reflect.DeepEqual(listed, single) || listed["courier_id"] != id || len(listed) != 9 {
 			t.Fatalf("%v != %v", listed, single)
 		}
 	}
@@ -136,7 +136,7 @@ func TestReadingThePast(t *testing.T) {
 	} {
 		v := view(tc.asOf)
 		if v["status"] != tc.status || (v["courier_id"] != nil) != tc.courier || (v["dispatched_at"] != nil) != tc.dispatched ||
-			(v["picked_up_at"] != nil) != tc.picked || (v["delivered_at"] != nil) != tc.delivered || len(v) != 13 {
+			(v["picked_up_at"] != nil) != tc.picked || (v["delivered_at"] != nil) != tc.delivered || len(v) != 15 || v["eta"] != nil {
 			t.Fatalf("as of %d: %v", tc.asOf, v)
 		}
 		r := s.get(fmt.Sprintf("/summary?as_of=%d", tc.asOf), "ops")
@@ -155,6 +155,7 @@ func TestReadingThePast(t *testing.T) {
 	if got, plain := s.get(fmt.Sprintf("/summary?as_of=%d", end), "ops").raw, s.get("/summary", "ops").raw; got != plain {
 		t.Fatalf("%s != %s", got, plain)
 	}
+	// The order is delivered, so the present has no estimate either.
 	if got, plain := view(end), s.get("/orders/"+id, "tu1").body; !reflect.DeepEqual(got, plain) {
 		t.Fatalf("%v != %v", got, plain)
 	}

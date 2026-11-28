@@ -25,12 +25,41 @@ type Scenario struct {
 	PrepMin     int   // preparation times are drawn from [PrepMin, PrepMax);
 	PrepMax     int   // both zero means 300 to 1500 seconds
 	Seats       []int // courier capacities, drawn at random; empty means all 1
+
+	Traffic   string  // name of a traffic profile, empty for none
+	Shifts    string  // name of a shift pattern, empty for no shifts
+	Scheduled float64 // share of orders placed for a later time
+	Ahead     int64   // how far past the earliest possible time they may be wanted
+	Late      float64 // share of reports that reach the service late
+	LateMax   int64   // longest such delay, 600 seconds if 0
 }
 
 // Day is one generated day.
 type Day struct {
 	Reset  engine.ResetBody
 	Orders []OrderRequest // ascending by At
+
+	seed    uint64
+	late    float64
+	lateMax int64
+}
+
+// delay is how long the report of one stop of an order is held up, 0 mostly. It
+// depends only on the day, the order and the stop, so that every policy meets the
+// same gaps in signal.
+func (d *Day) delay(request int, pickup bool) int64 {
+	if d.late == 0 {
+		return 0
+	}
+	stream := uint64(request) * 2
+	if pickup {
+		stream++
+	}
+	r := rand.New(rand.NewPCG(d.seed^0x5bd1e995, stream))
+	if r.Float64() >= d.late {
+		return 0
+	}
+	return 1 + r.Int64N(d.lateMax)
 }
 
 // OrderRequest is an order a customer will place.
@@ -39,6 +68,8 @@ type OrderRequest struct {
 	Restaurant int
 	Dropoff    model.Location
 	Price      int64
+	Scheduled  bool
+	Ahead      int64 // a scheduled order's time past the earliest possible one
 }
 
 // Generate builds the day a scenario and seed describe.
@@ -70,8 +101,12 @@ func (s Scenario) Generate(seed uint64) Day {
 		prepMin, prepMax = 300, 1500
 	}
 
-	var d Day
+	d := Day{seed: seed, late: s.Late, lateMax: s.LateMax}
+	if d.lateMax == 0 {
+		d.lateMax = 600
+	}
 	d.Reset.OpsToken = "ops"
+	d.Reset.Traffic = trafficProfile(s.Traffic, s.Day, seed)
 	for i := range s.Restaurants {
 		d.Reset.Restaurants = append(d.Reset.Restaurants, model.Restaurant{
 			ID: fmt.Sprintf("r%03d", i), Location: clustered(), PrepSeconds: int64(prepMin + r.IntN(prepMax-prepMin)),
@@ -112,6 +147,22 @@ func (s Scenario) Generate(seed uint64) Day {
 			price = min(max(price, model.MinPrice), model.MaxPrice)
 		}
 		d.Orders = append(d.Orders, OrderRequest{At: at(), Restaurant: ri, Dropoff: drop, Price: price})
+	}
+	// Drawn apart, so that a day differs from the same day without these
+	// features in nothing else.
+	extra := rand.New(rand.NewPCG(seed, 0x2545f4914f6cdd1d))
+	ahead := s.Ahead
+	if ahead == 0 {
+		ahead = 3 * 3600
+	}
+	for i := range d.Orders {
+		if extra.Float64() < s.Scheduled {
+			d.Orders[i].Scheduled = true
+			d.Orders[i].Ahead = extra.Int64N(ahead + 1)
+		}
+	}
+	for i := range d.Reset.Couriers {
+		d.Reset.Couriers[i].Shift = shiftOf(s.Shifts, i, len(d.Reset.Couriers), s.Day, extra)
 	}
 	slices.SortStableFunc(d.Orders, func(a, b OrderRequest) int { return int(a.At - b.At) })
 	return d

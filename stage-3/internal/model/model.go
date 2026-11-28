@@ -6,7 +6,7 @@ package model
 // Fixed constants of the domain.
 const (
 	MapMax         = 399  // largest valid x or y coordinate
-	SecondsBlock   = 20   // travel seconds per block
+	SecondsBlock   = 20   // travel seconds per block when there is no traffic table
 	PromiseSlack   = 900  // seconds added on top of ready_at + travel for promised_by
 	LateWindow     = 1800 // lateness after which an order is worth minus half its price
 	MinPrice       = 1000
@@ -32,9 +32,6 @@ type Location struct {
 func Blocks(a, b Location) int64 {
 	return int64(abs(a.X-b.X) + abs(a.Y-b.Y))
 }
-
-// Travel is the travel time in seconds between two locations.
-func Travel(a, b Location) int64 { return SecondsBlock * Blocks(a, b) }
 
 func abs(v int) int {
 	if v < 0 {
@@ -90,7 +87,23 @@ type Courier struct {
 	Route          []Stop   `json:"route"` // stops still to make for the held orders
 	// LeftAt is when the courier left Location for the first stop of its route.
 	// It is meaningless while the route is empty.
-	LeftAt int64 `json:"left_at"`
+	LeftAt int64  `json:"left_at"`
+	Shift  *Shift `json:"shift,omitempty"` // nil: on shift all day; never modified
+	// ReportedAt is the at of the courier's last accepted report, 0 before its
+	// first. No later report may carry a lower one.
+	ReportedAt int64 `json:"reported_at,omitempty"`
+}
+
+// Shift is the part of the day a courier works: from Start until just before End.
+type Shift struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
+}
+
+// OnShift reports whether the courier is on shift at time at, and so may be
+// dispatched to.
+func (c *Courier) OnShift(at int64) bool {
+	return c.Shift == nil || c.Shift.Start <= at && at < c.Shift.End
 }
 
 // ValidRoute reports whether route holds exactly the stops that the held orders
@@ -173,6 +186,9 @@ type Order struct {
 	PickedUpAt   int64       `json:"picked_up_at"`
 	DeliveredAt  int64       `json:"delivered_at"`
 	Pay          int64       `json:"pay"` // share of the courier's travel earned so far
+	// Scheduled marks an order the customer wants made for a time of its choosing,
+	// which is then its ReadyAt.
+	Scheduled bool `json:"scheduled,omitempty"`
 }
 
 // Location returns where a stop of the order is.

@@ -184,7 +184,7 @@ func (r *run) head(ci int, route []engine.StopView, at int64) {
 	}
 	r.mu.Unlock()
 	c.heading, c.underway = next, true
-	c.arrival = max(at+model.Travel(c.location, place), ready)
+	c.arrival = max(at+model.SecondsBlock*model.Blocks(c.location, place), ready)
 }
 
 // drive makes one courier report every stop it reaches by the end of the window.

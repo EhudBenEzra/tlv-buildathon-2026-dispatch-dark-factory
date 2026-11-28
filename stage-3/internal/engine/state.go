@@ -16,6 +16,7 @@ import (
 // the content of an export.
 type snapshot struct {
 	Restaurants []model.Restaurant  `json:"restaurants"`
+	Traffic     []model.Rate        `json:"traffic,omitempty"`
 	Couriers    []model.Courier     `json:"couriers"`
 	Customers   []model.Customer    `json:"customers"`
 	OpsToken    string              `json:"ops_token"`
@@ -87,6 +88,7 @@ type state struct {
 	couriers    map[string]int
 	orders      map[string]int
 	ledgerPos   map[string]int
+	ledgerOrder []int // per ledger entry, the index of its order
 }
 
 func orderID(index int) string { return fmt.Sprintf("o%09d", index+1) }
@@ -96,8 +98,13 @@ func emptySnapshot() *snapshot { return &snapshot{} }
 // buildState turns a snapshot into a state, rejecting any inconsistency. It takes
 // ownership of the snapshot.
 func buildState(s *snapshot) (*state, error) {
+	traffic, err := model.NewTraffic(s.Traffic)
+	if err != nil {
+		return nil, err
+	}
 	st := &state{
 		world: model.World{
+			Traffic:     traffic,
 			Restaurants: s.Restaurants,
 			Couriers:    s.Couriers,
 			Orders:      s.Orders,
@@ -167,8 +174,8 @@ func buildState(s *snapshot) (*state, error) {
 		if err := addToken(c.Token, caller{role: roleCourier, id: c.ID, courier: i}); err != nil {
 			return nil, err
 		}
-		if !validLocation(c.Location) || c.DeliveredCount < 0 || c.LeftAt < 0 ||
-			c.Capacity < model.MinCapacity || c.Capacity > model.MaxCapacity {
+		if !validLocation(c.Location) || c.DeliveredCount < 0 || c.LeftAt < 0 || c.ReportedAt < 0 ||
+			c.Capacity < model.MinCapacity || c.Capacity > model.MaxCapacity || !validShift(c.Shift) {
 			return nil, errors.New("invalid courier")
 		}
 	}
@@ -228,6 +235,7 @@ func buildState(s *snapshot) (*state, error) {
 			return nil, errors.New("duplicate ledger entry")
 		}
 		st.ledgerPos[e.OrderID] = i
+		st.ledgerOrder = append(st.ledgerOrder, idx)
 	}
 	for _, r := range st.replyList {
 		if r == nil {
@@ -262,6 +270,10 @@ func buildState(s *snapshot) (*state, error) {
 	return st, nil
 }
 
+func validShift(s *model.Shift) bool {
+	return s == nil || 0 <= s.Start && s.Start < s.End && s.End <= model.MaxTime
+}
+
 func validLocation(l model.Location) bool {
 	return l.X >= 0 && l.X <= model.MapMax && l.Y >= 0 && l.Y <= model.MapMax
 }
@@ -282,7 +294,8 @@ func (st *state) snapshot() *snapshot {
 		couriers[i].Route = slices.Clone(couriers[i].Route)
 	}
 	return &snapshot{
-		Restaurants: w.Restaurants, // immutable between resets
+		Restaurants: w.Restaurants,     // immutable between resets
+		Traffic:     w.Traffic.Table(), // immutable between resets
 		Couriers:    couriers,
 		Customers:   st.customers, // immutable between resets
 		OpsToken:    st.opsToken,

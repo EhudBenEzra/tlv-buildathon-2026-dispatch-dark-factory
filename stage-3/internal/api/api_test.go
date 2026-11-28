@@ -177,12 +177,13 @@ func TestOrderObjectAndTimes(t *testing.T) {
 		t.Fatalf("dispatch: %v %v", o, dispatches)
 	}
 	for _, f := range []string{"order_id", "customer_id", "restaurant_id", "dropoff", "price", "status", "placed_at",
-		"ready_at", "promised_by", "courier_id", "dispatched_at", "picked_up_at", "delivered_at"} {
+		"ready_at", "promised_by", "courier_id", "dispatched_at", "picked_up_at", "delivered_at",
+		"scheduled_for", "eta"} {
 		if _, ok := o[f]; !ok {
 			t.Errorf("order lacks %s", f)
 		}
 	}
-	if len(o) != 13 || o["picked_up_at"] != nil || o["delivered_at"] != nil {
+	if len(o) != 15 || o["picked_up_at"] != nil || o["delivered_at"] != nil || o["scheduled_for"] != nil {
 		t.Errorf("unexpected order fields: %v", o)
 	}
 }
@@ -220,7 +221,10 @@ func TestCheckOrder(t *testing.T) {
 	expect(t, s.do("POST", "/orders", "tu1", "k", order(0)), 409, "idempotency_key_reuse")
 	expect(t, s.do("POST", "/orders", "tu1", "fresh", order(0)), 409, "stale_time")
 	// stale time before state
-	expect(t, s.do("POST", "/couriers/c1/reports", "tc1", "s1", `{"event":"delivered","order_id":"zzz","at":0}`), 409, "stale_time")
+	// A courier that has reported nothing yet may send an old report, which the
+	// state then refuses; a pickup before the order's dispatch is stale.
+	expect(t, s.do("POST", "/couriers/c1/reports", "tc1", "s1", `{"event":"delivered","order_id":"zzz","at":0}`), 409, "wrong_order")
+	expect(t, s.do("POST", "/couriers/c1/reports", "tc1", "s2", `{"event":"picked_up","order_id":"o000000001","at":999}`), 409, "stale_time")
 	// at equal to the highest accepted time is accepted
 	expect(t, s.post("/ticks", "ops", `{"at":1001}`), 200, "")
 }
@@ -681,10 +685,11 @@ func TestExportImport(t *testing.T) {
 	i := strings.Index(exported.raw, `"state":"`) + 40
 	flipped[i] = map[bool]byte{true: 'B', false: 'A'}[flipped[i] == 'A']
 	for _, bad := range []string{``, `{}`, `[]`, `{"state":"x"}`, tampered, string(flipped),
-		strings.Replace(exported.raw, `"version":3`, `"version":4`, 1),
-		// The state of this service is not that of the stage 1 service.
-		strings.Replace(exported.raw, `"version":3`, `"version":2`, 1),
-		strings.Replace(exported.raw, `"version":3`, `"version":3,"extra":1`, 1)} {
+		strings.Replace(exported.raw, `"version":4`, `"version":5`, 1),
+		// The state of this service is not that of an earlier one.
+		strings.Replace(exported.raw, `"version":4`, `"version":3`, 1),
+		strings.Replace(exported.raw, `"version":4`, `"version":2`, 1),
+		strings.Replace(exported.raw, `"version":4`, `"version":4,"extra":1`, 1)} {
 		expect(t, target.do("POST", "/_test/import", "", "", bad), 422, "validation_failed")
 		check()
 	}

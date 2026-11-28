@@ -67,10 +67,30 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		}
 		return all
 	}
+	// earlier removes from an order what the stage 1 service did not say of it,
+	// checking that it says nothing there: nothing was scheduled, and only an
+	// order under way has an estimate.
+	earlier := func(o map[string]any, live bool) map[string]any {
+		t.Helper()
+		underway := live && (o["status"] == "dispatched" || o["status"] == "picked_up")
+		if v, ok := o["scheduled_for"]; !ok || v != nil {
+			t.Fatalf("%s: scheduled_for of %v", when, o)
+		}
+		if v, ok := o["eta"]; !ok || (v != nil) != underway {
+			t.Fatalf("%s: eta of %v", when, o)
+		}
+		delete(o, "scheduled_for")
+		delete(o, "eta")
+		return o
+	}
+	present := list("/orders?limit=200", "orders")
+	for _, o := range present {
+		earlier(o, true)
+	}
 	if len(h.Orders) > 200 || len(h.Ledger) > 200 {
 		t.Fatal("the fixture needs paging")
 	}
-	same("orders", list("/orders?limit=200", "orders"), h.Orders)
+	same("orders", present, h.Orders)
 	same("ledger", list("/ledger?limit=200", "entries"), h.Ledger)
 	same("summary", read("/summary"), h.Summary)
 	couriers := list("/couriers", "couriers")
@@ -88,6 +108,7 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		case "to_dropoff":
 			ids, route = []any{old["order_id"]}, []any{stop("dropoff")}
 		}
+		same("shift", c["shift"], nil)
 		same("capacity", c["capacity"], float64(1))
 		same("order_ids", c["order_ids"], ids)
 		same("route", c["route"], route)
@@ -95,7 +116,8 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 	for _, m := range h.Moments {
 		same(fmt.Sprintf("summary as of %d", m.At), read(fmt.Sprintf("/summary?as_of=%d", m.At)), m.Summary)
 		for _, o := range m.Orders {
-			same(fmt.Sprintf("order as of %d", m.At), read(fmt.Sprintf("/orders/%s?as_of=%d", o["order_id"], m.At)), o)
+			past := earlier(read(fmt.Sprintf("/orders/%s?as_of=%d", o["order_id"], m.At)), false)
+			same(fmt.Sprintf("order as of %d", m.At), past, o)
 		}
 	}
 }

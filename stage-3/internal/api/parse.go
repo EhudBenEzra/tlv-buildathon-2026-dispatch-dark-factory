@@ -113,12 +113,12 @@ func (c *checker) fail(message string) {
 
 // object requires v to be an object with exactly the named fields.
 func (c *checker) object(v any, what string, fields ...string) map[string]any {
-	return c.objectWith(v, what, "", fields...)
+	return c.objectWith(v, what, nil, fields...)
 }
 
 // objectWith requires v to be an object with the named fields and no others,
-// except that it may also have the optional one.
-func (c *checker) objectWith(v any, what, optional string, fields ...string) map[string]any {
+// except that it may also have any of the optional ones.
+func (c *checker) objectWith(v any, what string, optional []string, fields ...string) map[string]any {
 	m, ok := v.(map[string]any)
 	if !ok {
 		c.fail(what + " must be an object")
@@ -130,8 +130,10 @@ func (c *checker) objectWith(v any, what, optional string, fields ...string) map
 		}
 	}
 	allowed := len(fields)
-	if _, present := m[optional]; present && optional != "" {
-		allowed++
+	for _, f := range optional {
+		if _, present := m[f]; present {
+			allowed++
+		}
 	}
 	if len(m) > allowed {
 		c.fail("unknown field in " + what)
@@ -188,11 +190,15 @@ func decode(data []byte, read func(c *checker, v any)) *engine.Error {
 
 func parsePlaceOrder(data []byte) (body engine.PlaceOrderBody, fail *engine.Error) {
 	fail = decode(data, func(c *checker, v any) {
-		m := c.object(v, "body", "restaurant_id", "dropoff", "price", "at")
+		m := c.objectWith(v, "body", []string{"scheduled_for"}, "restaurant_id", "dropoff", "price", "at")
 		body.RestaurantID = c.text(m["restaurant_id"], "restaurant_id")
 		body.Dropoff = c.location(m["dropoff"], "dropoff")
 		body.Price = c.integer(m["price"], "price", model.MinPrice, model.MaxPrice)
 		body.At = c.integer(m["at"], "at", 0, model.MaxTime)
+		if v, present := m["scheduled_for"]; present {
+			t := c.integer(v, "scheduled_for", 0, model.MaxTime)
+			body.ScheduledFor = &t
+		}
 	})
 	return body, fail
 }
@@ -220,7 +226,19 @@ func parseTick(data []byte) (body engine.TickBody, fail *engine.Error) {
 
 func parseReset(data []byte) (body engine.ResetBody, fail *engine.Error) {
 	fail = decode(data, func(c *checker, v any) {
-		m := c.object(v, "body", "restaurants", "couriers", "customers", "ops_token")
+		m := c.objectWith(v, "body", []string{"traffic"}, "restaurants", "couriers", "customers", "ops_token")
+		if v, present := m["traffic"]; present {
+			// A table that is present but empty is not the same as none.
+			body.Traffic = []model.Rate{}
+			for _, item := range c.list(v, "traffic") {
+				r := c.object(item, "traffic entry", "from", "seconds_per_block")
+				body.Traffic = append(body.Traffic, model.Rate{
+					From: c.integer(r["from"], "from", 0, model.MaxTime),
+					SecondsPerBlock: c.integer(r["seconds_per_block"], "seconds_per_block",
+						model.MinSecondsPerBlock, model.MaxSecondsPerBlock),
+				})
+			}
+		}
 		for _, item := range c.list(m["restaurants"], "restaurants") {
 			r := c.object(item, "restaurant", "restaurant_id", "location", "prep_seconds")
 			body.Restaurants = append(body.Restaurants, model.Restaurant{
@@ -230,7 +248,7 @@ func parseReset(data []byte) (body engine.ResetBody, fail *engine.Error) {
 			})
 		}
 		for _, item := range c.list(m["couriers"], "couriers") {
-			r := c.objectWith(item, "courier", "capacity", "courier_id", "location", "token")
+			r := c.objectWith(item, "courier", []string{"capacity", "shift"}, "courier_id", "location", "token")
 			seed := engine.CourierSeed{
 				ID:       c.text(r["courier_id"], "courier_id"),
 				Location: c.location(r["location"], "location"),
@@ -238,6 +256,13 @@ func parseReset(data []byte) (body engine.ResetBody, fail *engine.Error) {
 			}
 			if v, present := r["capacity"]; present {
 				seed.Capacity = int(c.integer(v, "capacity", model.MinCapacity, model.MaxCapacity))
+			}
+			if v, present := r["shift"]; present {
+				s := c.object(v, "shift", "start", "end")
+				seed.Shift = &model.Shift{
+					Start: c.integer(s["start"], "shift.start", 0, model.MaxTime),
+					End:   c.integer(s["end"], "shift.end", 0, model.MaxTime),
+				}
 			}
 			body.Couriers = append(body.Couriers, seed)
 		}

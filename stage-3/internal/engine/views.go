@@ -17,6 +17,10 @@ type OrderView struct {
 	DispatchedAt *int64            `json:"dispatched_at"`
 	PickedUpAt   *int64            `json:"picked_up_at"`
 	DeliveredAt  *int64            `json:"delivered_at"`
+	ScheduledFor *int64            `json:"scheduled_for"`
+	// ETA is when the order will be delivered, null unless it is under way and
+	// the read is not one of the past.
+	ETA *int64 `json:"eta"`
 }
 
 // Stop actions of a route.
@@ -47,6 +51,7 @@ type CourierView struct {
 	Capacity       int                 `json:"capacity"`
 	OrderIDs       []string            `json:"order_ids"`
 	Route          []StopView          `json:"route"`
+	Shift          *model.Shift        `json:"shift"`
 }
 
 // DispatchView is one entry of a dispatches array.
@@ -64,9 +69,19 @@ func happened(t, asOf int64) *int64 {
 	return &t
 }
 
+// liveOrderView renders an order as it stands, with its estimated delivery.
+func (st *state) liveOrderView(i int) OrderView {
+	v := st.orderView(i, st.at)
+	if v.Status == model.Dispatched || v.Status == model.PickedUp {
+		eta := st.eta(i)
+		v.ETA = &eta
+	}
+	return v
+}
+
 // orderView renders an order as it stood at time asOf, which must not be before
-// it was placed. It copies every value, so the result stays valid after the lock
-// is released.
+// it was placed. It carries no estimate. It copies every value, so the result
+// stays valid after the lock is released.
 func (st *state) orderView(i int, asOf int64) OrderView {
 	o := &st.world.Orders[i]
 	v := OrderView{
@@ -82,6 +97,10 @@ func (st *state) orderView(i int, asOf int64) OrderView {
 		DispatchedAt: happened(o.DispatchedAt, asOf),
 		PickedUpAt:   happened(o.PickedUpAt, asOf),
 		DeliveredAt:  happened(o.DeliveredAt, asOf),
+	}
+	if o.Scheduled {
+		ready := o.ReadyAt
+		v.ScheduledFor = &ready
 	}
 	if v.DispatchedAt != nil {
 		v.Status = model.Dispatched
@@ -126,6 +145,10 @@ func (st *state) courierView(i int) CourierView {
 	if len(c.Route) > 0 {
 		id := st.world.Orders[c.Route[0].Order].ID
 		v.OrderID = &id
+	}
+	if c.Shift != nil {
+		shift := *c.Shift
+		v.Shift = &shift
 	}
 	return v
 }

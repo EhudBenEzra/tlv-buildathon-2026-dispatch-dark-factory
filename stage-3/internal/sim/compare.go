@@ -47,6 +47,7 @@ func (r *Result) add(x Result) {
 	r.OnTime += x.OnTime
 	r.Lost += x.Lost
 	r.Shared += x.Shared
+	r.Late += x.Late
 	r.Requests += x.Requests
 	r.MaxCall = max(r.MaxCall, x.MaxCall)
 	r.TotalCall += x.TotalCall

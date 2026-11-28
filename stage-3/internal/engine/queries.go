@@ -39,20 +39,22 @@ func (e *Engine) query(token string, view func(caller) (any, *Error)) Response {
 
 // asOf reads the as_of parameter: the time of the day at which a read wants to
 // see the day, from 0 to the highest accepted at, which is also the default.
-func (e *Engine) asOf(q url.Values, badQuery *Error) (int64, *Error) {
+// past reports that the parameter was given, which makes it a read of the past
+// even when it names the present.
+func (e *Engine) asOf(q url.Values, badQuery *Error) (t int64, past bool, fail *Error) {
 	if badQuery != nil {
-		return 0, badQuery
+		return 0, false, badQuery
 	}
 	values, given := q["as_of"]
 	if !given {
-		return e.st.at, nil
+		return e.st.at, false, nil
 	}
 	if len(values) == 1 {
 		if t, ok := parseDigits(values[0]); ok && t <= e.st.at {
-			return t, nil
+			return t, true, nil
 		}
 	}
-	return 0, Invalid("as_of must be a time from 0 to the highest accepted at")
+	return 0, false, Invalid("as_of must be a time from 0 to the highest accepted at")
 }
 
 // parseDigits reads a non-negative integer written with digits only.
@@ -77,9 +79,12 @@ func (e *Engine) GetOrder(token, id string, q url.Values, badQuery *Error) Respo
 		if !ok || who.role == roleCustomer && e.st.world.Orders[i].CustomerID != who.id {
 			return nil, NotFound("no such order")
 		}
-		t, fail := e.asOf(q, badQuery)
+		t, past, fail := e.asOf(q, badQuery)
 		if fail != nil {
 			return nil, fail
+		}
+		if !past {
+			return e.st.liveOrderView(i), nil
 		}
 		if e.st.world.Orders[i].PlacedAt > t {
 			return nil, NotFound("the order had not been placed at that time")
@@ -203,7 +208,7 @@ func (e *Engine) ListOrders(token string, q url.Values, badQuery *Error) Respons
 					result.HasMore = true
 					break
 				}
-				result.Orders = append(result.Orders, e.st.orderView(i, e.st.at))
+				result.Orders = append(result.Orders, e.st.liveOrderView(i))
 			}
 			return result, nil
 		}
@@ -215,7 +220,7 @@ func (e *Engine) ListOrders(token string, q url.Values, badQuery *Error) Respons
 				result.HasMore = true
 				break
 			}
-			result.Orders = append(result.Orders, e.st.orderView(i, e.st.at))
+			result.Orders = append(result.Orders, e.st.liveOrderView(i))
 		}
 		return result, nil
 	})
@@ -272,10 +277,11 @@ func (st *state) summary(t int64) SummaryView {
 			v.Value += value
 		}
 	}
-	// The ledger is in the order of delivery.
-	for _, entry := range st.ledger {
-		if !orders[st.orders[entry.OrderID]].DeliveredBy(t) {
-			break
+	// The ledger is in the order the delivered reports were accepted, which late
+	// reports keep from being the order of delivery.
+	for i, entry := range st.ledger {
+		if !orders[st.ledgerOrder[i]].DeliveredBy(t) {
+			continue
 		}
 		v.Delivered++
 		v.RestaurantTotal += entry.Restaurant
@@ -291,7 +297,7 @@ func (e *Engine) Summary(token string, q url.Values, badQuery *Error) Response {
 		if who.role != roleOps {
 			return nil, errForbidden
 		}
-		t, fail := e.asOf(q, badQuery)
+		t, _, fail := e.asOf(q, badQuery)
 		if fail != nil {
 			return nil, fail
 		}

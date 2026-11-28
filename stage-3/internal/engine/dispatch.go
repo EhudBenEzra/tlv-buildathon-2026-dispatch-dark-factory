@@ -63,8 +63,10 @@ func (e *Engine) dispatch(trigger model.Trigger, reporter int, ch *changes) disp
 	return result
 }
 
-// assign dispatches an order if the courier has room and the order is
-// undispatched. This is the only place a dispatch happens.
+// assign dispatches an order if the courier is on shift and has room, and the
+// order is undispatched. This is the only place a dispatch happens, and it
+// happens at the highest accepted at, which for a late report is later than the
+// report's own: the shift is judged at that time.
 func (st *state) assign(a model.Assignment, fx *effects, ch *changes) {
 	w := &st.world
 	if a.Courier < 0 || a.Courier >= len(w.Couriers) {
@@ -72,7 +74,7 @@ func (st *state) assign(a model.Assignment, fx *effects, ch *changes) {
 	}
 	pos, pending := slices.BinarySearch(w.Pending, a.Order)
 	c := &w.Couriers[a.Courier]
-	if !pending || len(c.Held) >= c.Capacity {
+	if !pending || len(c.Held) >= c.Capacity || !c.OnShift(st.at) {
 		return
 	}
 	o := &w.Orders[a.Order]
@@ -123,9 +125,9 @@ func (st *state) reroute(r model.Route, fx *effects, ch *changes) {
 }
 
 // overdueAssignments pairs every order that is past its promised_by with a
-// courier that holds nothing, nearest first, for as long as such couriers last. A
-// policy normally leaves nothing to do here; this makes the rule independent of
-// the policy.
+// courier on shift that holds nothing, nearest first, for as long as such
+// couriers last. A policy normally leaves nothing to do here; this makes the rule
+// independent of the policy.
 func (st *state) overdueAssignments() []model.Assignment {
 	w := &st.world
 	var out []model.Assignment
@@ -138,10 +140,10 @@ func (st *state) overdueAssignments() []model.Assignment {
 		best := model.NoIndex
 		var bestDist int64
 		for ci := range w.Couriers {
-			if !w.Couriers[ci].Idle() || used[ci] {
+			if c := &w.Couriers[ci]; !c.Idle() || !c.OnShift(st.at) || used[ci] {
 				continue
 			}
-			d := model.Travel(w.Couriers[ci].Location, o.Pickup)
+			d := model.Blocks(w.Couriers[ci].Location, o.Pickup)
 			if best == model.NoIndex || d < bestDist {
 				best, bestDist = ci, d
 			}

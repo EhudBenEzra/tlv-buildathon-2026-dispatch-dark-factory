@@ -7,7 +7,14 @@ import (
 	"dispatch/internal/model"
 )
 
-const epsilon = 1.0 // improvement, in agorot, worth changing a plan for
+const (
+	epsilon = 1.0 // improvement, in agorot, worth changing a plan for
+	// reach bounds how far along a long plan stops of a held order are tried, and
+	// from what length a courier's re-sequencing heeds the work limit.
+	reach = 24
+	// maxAdopted bounds the orders without a plan that one call tries to place.
+	maxAdopted = 256
+)
 
 // Dispatch implements model.Policy.
 func (p *Planner) Dispatch(w *model.World, now int64, trigger model.Trigger, reporter int) model.Decision {
@@ -72,7 +79,7 @@ func (p *Planner) adoptOrphans() {
 	slices.SortStableFunc(orphans, func(a, b int) int {
 		return cmp.Compare(p.w.Orders[b].Price, p.w.Orders[a].Price)
 	})
-	for _, oi := range orphans {
+	for _, oi := range orphans[:min(len(orphans), maxAdopted)] {
 		if p.work <= 0 {
 			break
 		}
@@ -134,7 +141,11 @@ func (p *Planner) resequence(ci int) {
 			orders = append(orders, s.Order)
 		}
 	}
+	long := len(c.seq) > reach
 	for _, oi := range orders {
+		if long && p.work <= 0 {
+			return
+		}
 		if c.lock > 0 && c.seq[0].Order == oi {
 			continue // the courier is on its way to one of its stops
 		}
@@ -172,13 +183,13 @@ func (p *Planner) moveHeld(c *courierPlan, oi int) {
 		}
 	}
 	n := len(others)
-	for i := c.lock; i <= n; i++ {
+	for i := c.lock; i <= min(n, reach); i++ {
 		if pickedUp {
 			p.trial = append(append(append(p.trial[:0], others[:i]...), model.Stop{Order: oi}), others[i:]...)
 			try()
 			continue
 		}
-		for j := i; j <= n; j++ {
+		for j := i; j <= min(n, i+reach); j++ {
 			p.trial = append(append(p.trial[:0], others[:i]...), model.Stop{Order: oi, Pickup: true})
 			p.trial = append(append(append(p.trial, others[i:j]...), model.Stop{Order: oi}), others[j:]...)
 			try()
@@ -203,14 +214,32 @@ func (d *departures) send(ci, oi int) {
 	courier := &p.w.Couriers[ci]
 	if len(courier.Held)+d.got[ci] == 0 {
 		o := &p.w.Orders[oi]
-		drive := model.Travel(courier.Location, o.Pickup)
+		drive := p.travel(courier.Location, o.Pickup, p.now)
 		empty := drive + max(0, o.ReadyAt-p.now-drive)
+		if o.Scheduled {
+			// Waiting for the chosen time is idle time that other work can use.
+			empty = drive + min(max(0, o.ReadyAt-p.now-drive), p.p.Early)
+		}
 		stats := &p.w.Plan.Stats
 		stats.Deadhead = (stats.Deadhead*31 + empty) / 32
 	}
 	d.sent[oi] = ci
 	d.got[ci]++
 	d.out.Dispatches = append(d.out.Dispatches, model.Assignment{Courier: ci, Order: oi})
+}
+
+// handOver gives a courier whose shift is about to end the orders of its plan,
+// as far as it has room: this is the last chance, and it finishes its route.
+func (d *departures) handOver(ci int) {
+	c := &d.p.couriers[ci]
+	for _, s := range c.seq {
+		if c.held+d.got[ci] >= c.capacity {
+			break
+		}
+		if s.Pickup && d.p.w.Orders[s.Order].Status == model.Placed {
+			d.send(ci, s.Order)
+		}
+	}
 }
 
 // depart dispatches the orders couriers are about to leave for, sends any order
@@ -220,18 +249,28 @@ func (p *Planner) depart(reporter int) model.Decision {
 	d := &departures{p: p, sent: map[int]int{}, got: map[int]int{}}
 	for ci := range p.couriers {
 		c := &p.couriers[ci]
-		if c.lock > 0 || len(c.seq) == 0 {
-			continue // on its way, or nothing to do
+		if !c.onShift || len(c.seq) == 0 {
+			continue // can be given nothing, or nothing to give
+		}
+		if c.end-p.now <= p.p.Handover {
+			d.handOver(ci)
+			continue
+		}
+		if c.lock > 0 {
+			continue // on its way
 		}
 		next := c.seq[0]
 		o := &p.w.Orders[next.Order]
 		if o.Status != model.Placed || c.held >= c.capacity {
 			continue
 		}
+		leave := o.ReadyAt - p.travel(c.from, o.Pickup, p.now) // to arrive as it is ready
+		if o.Scheduled && p.now+p.p.Early < leave {
+			continue // nothing is gained by setting out yet
+		}
 		// A courier holding nothing can wait where it is. While courier time is
 		// scarce it does so until it must leave, keeping the choice open.
-		if c.held == 0 && p.pressure > 0 &&
-			p.now+p.p.Lead < o.ReadyAt-model.Travel(c.from, o.Pickup) {
+		if c.held == 0 && p.pressure > 0 && p.now+p.p.Lead < leave && p.now+p.p.Lead < c.end {
 			continue
 		}
 		d.send(ci, next.Order)
@@ -264,11 +303,13 @@ func (p *Planner) depart(reporter int) model.Decision {
 	return d.out
 }
 
-// rushOverdue gives orders past their promised_by to the couriers that hold
-// nothing: first those that can still earn something, the best paying per second
-// of carrying first, then the hopeless ones, the shortest first.
+// rushOverdue gives orders past their promised_by to the couriers on shift that
+// hold nothing: first those that can still earn something, the best paying per
+// second of carrying first, then the hopeless ones, the shortest first.
 func (p *Planner) rushOverdue(d *departures) {
-	free := func(ci int) bool { return p.couriers[ci].held == 0 && d.got[ci] == 0 }
+	free := func(ci int) bool {
+		return p.couriers[ci].onShift && p.couriers[ci].held == 0 && d.got[ci] == 0
+	}
 	idle := 0
 	for ci := range p.couriers {
 		if free(ci) {
@@ -288,7 +329,7 @@ func (p *Planner) rushOverdue(d *departures) {
 		if _, sent := d.sent[oi]; sent || o.PromisedBy >= p.now {
 			continue
 		}
-		carry := model.Travel(o.Pickup, o.Dropoff)
+		carry := p.travel(o.Pickup, o.Dropoff, p.now)
 		worth := -float64(carry)
 		if v := model.DeliveredValue(o.Price, o.PromisedBy, p.now+carry); v > 0 {
 			worth = float64(v) / float64(carry+1)
@@ -323,8 +364,8 @@ func (p *Planner) rushOverdue(d *departures) {
 func (p *Planner) urgentScore(ci, oi int) float64 {
 	c := &p.couriers[ci]
 	o := &p.w.Orders[oi]
-	toRest := model.Travel(c.from, o.Pickup)
-	end := max(p.now+toRest, o.ReadyAt) + model.Travel(o.Pickup, o.Dropoff)
+	ready := max(p.now+p.travel(c.from, o.Pickup, p.now), o.ReadyAt)
+	end := ready + p.travel(o.Pickup, o.Dropoff, ready)
 	score := float64(model.DeliveredValue(o.Price, o.PromisedBy, end)) - p.rate*float64(end-p.now)
 	w := walk{t: end, pos: o.Dropoff, load: c.held}
 	var skipped []int

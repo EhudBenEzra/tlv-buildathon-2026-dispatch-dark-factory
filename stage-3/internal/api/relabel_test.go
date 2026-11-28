@@ -35,9 +35,9 @@ func TestRelabelledDocumentsAreRefused(t *testing.T) {
 		}
 		return out
 	}
-	bad := []string{relabel(string(stage1), "2", "3"), relabel(string(stage1), "2", "1")}
+	bad := []string{relabel(string(stage1), "2", "3"), relabel(string(stage1), "2", "4"), relabel(string(stage1), "2", "1")}
 	for _, document := range own {
-		bad = append(bad, relabel(document, "3", "2"), relabel(document, "3", "1"), relabel(document, "3", "4"))
+		bad = append(bad, relabel(document, "4", "3"), relabel(document, "4", "2"), relabel(document, "4", "5"))
 	}
 	for _, document := range bad {
 		expect(t, target.do("POST", "/_test/import", "", "", document), 422, "validation_failed")

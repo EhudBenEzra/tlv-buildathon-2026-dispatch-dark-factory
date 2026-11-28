@@ -7,6 +7,7 @@ type World struct {
 	Couriers    []Courier    // sorted by id, so a lower index is a lower courier_id
 	Orders      []Order      // creation order, which is also (placed_at, id) order
 	Pending     []int        // indices of accepted, undispatched orders, ascending
+	Traffic     Traffic      // how long travel takes by time of day
 	Plan        Plan
 }
 
@@ -94,9 +95,10 @@ type Policy interface {
 	// A policy that returns false may record demand statistics but must leave the
 	// queues untouched.
 	Admit(w *World, now int64, idx int) bool
-	// Dispatch returns what to do at time now. reporter is the courier whose
-	// report is being answered, and may have its whole route reordered; it is
-	// NoIndex for other requests. Any other courier with a route is on its way
-	// and keeps its next stop.
+	// Dispatch returns what to do at time now, the highest accepted at. reporter
+	// is the courier whose report is being answered, and may have its whole route
+	// reordered; it is NoIndex for other requests. Any other courier with a route
+	// is on its way and keeps its next stop. Only a courier on shift at now may be
+	// given an order.
 	Dispatch(w *World, now int64, trigger Trigger, reporter int) Decision
 }

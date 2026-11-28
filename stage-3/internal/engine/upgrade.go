@@ -53,15 +53,16 @@ type stage1Plan struct {
 	Stats  model.Stats `json:"stats"`
 }
 
-// upgrade converts a stage 1 state. Every courier gets capacity 1. A courier with
+// upgrade converts a stage 1 state to a stage 2 one, as the stage 2 service did.
+// Every courier gets capacity 1. A courier with
 // an order holds it, its route is the stops the order still needs, and it is on
 // its way to the first of them since the dispatch or the pickup. Stored
 // responses are carried over untouched, so repeats receive them as they were.
 //
 // No order carries travel pay yet: with one order at a time, the only leg that
 // pays is the one from pickup to drop-off, which is still being travelled.
-func (old *stage1Snapshot) upgrade() (*snapshot, error) {
-	snap := &snapshot{
+func (old *stage1Snapshot) upgrade() (*stage2Snapshot, error) {
+	snap := &stage2Snapshot{
 		Restaurants: old.Restaurants,
 		Customers:   old.Customers,
 		OpsToken:    old.OpsToken,
@@ -71,7 +72,7 @@ func (old *stage1Snapshot) upgrade() (*snapshot, error) {
 		Plan:        model.Plan{Stats: old.Plan.Stats},
 	}
 	for _, o := range old.Orders {
-		snap.Orders = append(snap.Orders, model.Order{
+		snap.Orders = append(snap.Orders, stage2Order{
 			ID:           o.ID,
 			CustomerID:   o.CustomerID,
 			RestaurantID: o.RestaurantID,
@@ -89,7 +90,7 @@ func (old *stage1Snapshot) upgrade() (*snapshot, error) {
 		})
 	}
 	for _, c := range old.Couriers {
-		courier := model.Courier{
+		courier := stage2Courier{
 			ID:             c.ID,
 			Token:          c.Token,
 			Capacity:       model.MinCapacity,

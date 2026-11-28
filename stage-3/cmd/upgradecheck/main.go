@@ -184,7 +184,7 @@ func (d *driver) leave(id string, at int64) {
 	if next.Action == engine.ActionPickup {
 		place = d.places[next.OrderID][0]
 	}
-	arrive := at + model.Travel(c.location, place)
+	arrive := at + model.SecondsBlock*model.Blocks(c.location, place)
 	if next.Action == engine.ActionPickup {
 		arrive = max(arrive, d.ready[next.OrderID])
 	}

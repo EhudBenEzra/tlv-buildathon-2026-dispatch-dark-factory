@@ -23,12 +23,14 @@ type CourierSeed struct {
 	ID       string
 	Location model.Location
 	Token    string
-	Capacity int // 0 when the body names none, which means one
+	Capacity int          // 0 when the body names none, which means one
+	Shift    *model.Shift // nil when the body names none
 }
 
 // ResetBody is the body of POST /_test/reset after type validation.
 type ResetBody struct {
 	Restaurants []model.Restaurant
+	Traffic     []model.Rate // nil when the body names no table
 	Couriers    []CourierSeed
 	Customers   []model.Customer
 	OpsToken    string
@@ -73,6 +75,11 @@ func resetSnapshot(body ResetBody) (*snapshot, *Error) {
 	if !claim(body.OpsToken) {
 		return nil, badToken
 	}
+	traffic, err := model.NewTraffic(body.Traffic)
+	if err != nil {
+		return nil, Invalid(err.Error())
+	}
+	snap.Traffic = traffic.Table()
 	restaurantID, courierID, customerID := unique(), unique(), unique()
 	for _, r := range body.Restaurants {
 		if !restaurantID(r.ID) {
@@ -99,8 +106,11 @@ func resetSnapshot(body ResetBody) (*snapshot, *Error) {
 		if capacity < model.MinCapacity || capacity > model.MaxCapacity {
 			return nil, Invalid("capacity out of range")
 		}
+		if !validShift(c.Shift) {
+			return nil, Invalid("a shift needs 0 <= start < end")
+		}
 		snap.Couriers = append(snap.Couriers, model.Courier{
-			ID: c.ID, Token: c.Token, Capacity: capacity, Location: c.Location,
+			ID: c.ID, Token: c.Token, Capacity: capacity, Location: c.Location, Shift: c.Shift,
 		})
 	}
 	for _, c := range body.Customers {
@@ -146,8 +156,10 @@ func internalError(what string, err error) Response {
 
 const (
 	exportFormat  = "dispatch.state"
-	exportVersion = 3
-	stage1Version = 2 // the documents of the stage 1 service, imported by upgrading
+	exportVersion = 4
+	// The documents of the earlier services, imported by upgrading.
+	stage1Version = 2
+	stage2Version = 3
 	maxStateBytes = 1 << 30
 )
 
@@ -209,21 +221,27 @@ func (e *Engine) Import(fields map[string]any) Response {
 	return e.replace(snap)
 }
 
+// versionNumber is the version a document is labelled with, if it is one this
+// service reads.
+func versionNumber(label string) (int, bool) {
+	for _, v := range []int{stage1Version, stage2Version, exportVersion} {
+		if label == strconv.Itoa(v) {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
 func decodeExport(fields map[string]any) (*snapshot, error) {
 	format, _ := fields["format"].(string)
-	version, _ := fields["version"].(json.Number)
+	label, _ := fields["version"].(json.Number)
 	sum, _ := fields["sha256"].(string)
 	data, _ := fields["state"].(string)
-	current := version.String() == strconv.Itoa(exportVersion)
-	previous := version.String() == strconv.Itoa(stage1Version)
-	if len(fields) != 4 || format != exportFormat || !current && !previous {
+	version, known := versionNumber(label.String())
+	if len(fields) != 4 || format != exportFormat || !known {
 		return nil, errors.New("unrecognised envelope")
 	}
-	labelled := exportVersion
-	if previous {
-		labelled = stage1Version
-	}
-	if sum != digest(labelled, data) {
+	if sum != digest(version, data) {
 		return nil, errors.New("digest mismatch")
 	}
 	raw, err := base64.StdEncoding.DecodeString(data)
@@ -237,12 +255,21 @@ func decodeExport(fields map[string]any) (*snapshot, error) {
 	dec := json.NewDecoder(io.LimitReader(zr, maxStateBytes))
 	dec.DisallowUnknownFields()
 	var snap *snapshot
-	if previous {
+	switch version {
+	case stage1Version:
 		var old stage1Snapshot
+		var second *stage2Snapshot
 		if err = dec.Decode(&old); err == nil {
-			snap, err = old.upgrade()
+			if second, err = old.upgrade(); err == nil {
+				snap = second.upgrade()
+			}
 		}
-	} else {
+	case stage2Version:
+		var old stage2Snapshot
+		if err = dec.Decode(&old); err == nil {
+			snap = old.upgrade()
+		}
+	default:
 		snap = &snapshot{}
 		err = dec.Decode(snap)
 	}

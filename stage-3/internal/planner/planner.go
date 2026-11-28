@@ -12,6 +12,13 @@
 //   - dispatch: an order is dispatched only when its courier is about to leave for
 //     it, so it can still move to a better place until then.
 //
+// Travel takes the rate in force when a courier would leave. A scheduled order is
+// not set out for before its food is nearly ready, and the wait until then costs
+// nothing, so other work fills it. A courier is given orders only while on shift:
+// shortly before the end it is handed what its plan holds, including pickups it
+// will only set out for a little after the end, since a courier finishes its
+// route.
+//
 // The price of courier time follows demand. While the couriers can serve what is
 // being asked of them only a token base price applies, which chooses between
 // places that earn the same. When demand exceeds capacity the price rises to the
@@ -54,6 +61,14 @@ type Params struct {
 
 	Lead int64 // seconds a courier leaves ahead of the last on-time moment
 
+	Early   int64   // seconds a courier sets out for a scheduled order before it must
+	Horizon int64   // how far apart in ready time two orders still compete for a plan
+	MaxPlan int     // orders a plan may hold in all, however far apart
+	Future  float64 // share of the price of time charged to orders beyond the horizon
+
+	Overrun  int64 // how long after its shift a courier may set out for a pickup
+	Handover int64 // how long before its end a courier is given what its plan holds
+
 	// Work limits of one call, in stops evaluated while re-planning. They are
 	// what bounds the time a call holds the engine: requests queue behind one
 	// another, so 50 ticks in flight against a full backlog must fit in the
@@ -85,6 +100,12 @@ func Default() Params {
 		EndWeight:    1.0,
 		EndNearest:   12,
 		Lead:         400,
+		Early:        180,
+		Horizon:      1800,
+		MaxPlan:      40,
+		Future:       1.0,
+		Overrun:      900,
+		Handover:     90,
 		TickWork:     120_000,
 		EventWork:    20_000,
 		InitDeadhead: 1200,
@@ -93,6 +114,10 @@ func Default() Params {
 }
 
 const millionth = 1e-6
+
+// noEnd stands for the end of the shift of a courier that has none: later than
+// any time, with room to add to it.
+const noEnd = int64(1) << 62
 
 // Planner implements model.Policy. It keeps no state between calls other than
 // reusable buffers; the engine serialises the calls.
@@ -111,7 +136,13 @@ type Planner struct {
 	prefix   []walk
 	trial    []model.Stop
 	samples  []rated
+	pairs    map[int]uint8
+	steps    int64 // stops evaluated since the planner was built
 }
+
+// Steps is the number of stops the planner has evaluated since it was built: a
+// measure of its work that does not depend on the machine.
+func (p *Planner) Steps() int64 { return p.steps }
 
 // New builds a planner.
 func New(p Params) *Planner { return &Planner{p: p} }
@@ -122,8 +153,11 @@ type courierPlan struct {
 	from     model.Location
 	lock     int // leading stops that may not change: 1 while on its way
 	capacity int
-	held     int // orders it holds
-	planned  int // orders in the plan that it does not hold yet
+	held     int   // orders it holds
+	planned  int   // orders in the plan that it does not hold yet
+	end      int64 // when its shift ends, noEnd without one
+	onShift  bool  // it may be given orders now
+	over     bool  // its shift has ended
 	seq      []model.Stop
 	score    float64
 	value    float64
@@ -137,24 +171,58 @@ type walk struct {
 	load  int // orders held at this point of the plan
 	value float64
 	cost  float64
+	// atEnd is one more than the orders held when the walk passes the end of the
+	// shift, 0 before it does. late counts the orders it then sets out for, which
+	// must be handed over before the shift ends.
+	atEnd, late int
+}
+
+// travel is the time of a trip started at time at.
+func (p *Planner) travel(a, b model.Location, at int64) int64 { return p.w.Traffic.Travel(a, b, at) }
+
+// setOut is when a courier free at time t at a place leaves for the pickup of a
+// scheduled order: no earlier than needed to be there as the food is ready.
+func (p *Planner) setOut(t int64, from model.Location, o *model.Order) int64 {
+	leave := o.ReadyAt - p.travel(from, o.Pickup, t) - p.p.Early
+	if leave <= t {
+		return t
+	}
+	// The traffic may differ by then.
+	return max(t, o.ReadyAt-p.travel(from, o.Pickup, leave)-p.p.Early)
 }
 
 // step moves a courier on to the next stop. It reports false if the stop breaks a
 // rule: more orders than the courier may hold, leaving for a pickup after
-// promised_by, or delivering an order it need not take more than 1,800 s late.
+// promised_by or too long after the shift, or delivering an order it need not
+// take more than 1,800 s late.
 func (p *Planner) step(c *courierPlan, w *walk, s model.Stop) bool {
 	p.work--
+	p.steps++
 	o := &p.w.Orders[s.Order]
 	optional := o.Status == model.Placed
 	place := o.Location(s.Pickup)
+	depart := w.t
+	if optional && s.Pickup && o.Scheduled {
+		depart = p.setOut(w.t, w.pos, o)
+	}
+	if depart >= c.end && w.atEnd == 0 {
+		w.atEnd = w.load + 1
+	}
 	if optional && s.Pickup {
-		if w.t > o.PromisedBy || w.load >= c.capacity {
+		if depart > o.PromisedBy || w.load >= c.capacity {
 			return false
+		}
+		if depart >= c.end {
+			// Only an order handed over before the end can still be set out for.
+			if c.over || depart >= c.end+p.p.Overrun || w.atEnd+w.late > c.capacity {
+				return false
+			}
+			w.late++
 		}
 		w.load++
 	}
-	drive := model.Travel(w.pos, place)
-	arrive := max(w.t+drive, p.now)
+	drive := p.travel(w.pos, place, depart)
+	arrive := max(depart+drive, p.now)
 	leave := arrive
 	if s.Pickup {
 		leave = max(arrive, o.ReadyAt)
@@ -173,12 +241,16 @@ func (p *Planner) step(c *courierPlan, w *walk, s model.Stop) bool {
 func (c *courierPlan) start() walk { return walk{t: c.at, pos: c.from, load: c.held} }
 
 // finish turns the end of a walk into the score and cost of the plan walked.
-func (p *Planner) finish(w *walk) (score, cost float64) {
+func (p *Planner) finish(c *courierPlan, w *walk) (score, cost float64) {
 	if p.rate == 0 {
 		// Time is free, so where the courier ends up does not matter.
 		return w.value, w.cost
 	}
-	cost = w.cost + p.p.EndWeight*p.remoteness(w.pos)
+	cost = w.cost
+	// Where a courier ends its shift does not matter either.
+	if w.t < c.end-p.p.Horizon/3 {
+		cost += p.p.EndWeight * p.remoteness(w.pos) * float64(p.w.Traffic.Rate(w.t)) / model.SecondsBlock
+	}
 	return w.value - p.rate*cost, cost
 }
 
@@ -190,7 +262,7 @@ func (p *Planner) evaluate(c *courierPlan, seq []model.Stop) (score, value, cost
 			return 0, 0, 0, false
 		}
 	}
-	score, cost = p.finish(&w)
+	score, cost = p.finish(c, &w)
 	return score, w.value, cost, true
 }
 
@@ -221,7 +293,8 @@ func (p *Planner) surveyMap() {
 }
 
 // remoteness is the mean travel time from a place to the restaurants nearest it,
-// an estimate of the empty drive to the next order.
+// at the rate of a day without traffic: an estimate of the empty drive to the
+// next order.
 func (p *Planner) remoteness(l model.Location) float64 {
 	slot := l.X*mapSide + l.Y
 	if v := p.reach[slot]; v >= 0 {
@@ -231,7 +304,7 @@ func (p *Planner) remoteness(l model.Location) float64 {
 	k := min(p.p.EndNearest, len(nearest), len(p.w.Restaurants))
 	n := 0
 	for i := range p.w.Restaurants {
-		d := model.Travel(l, p.w.Restaurants[i].Location)
+		d := model.SecondsBlock * model.Blocks(l, p.w.Restaurants[i].Location)
 		if n == k && d >= nearest[n-1] {
 			continue
 		}
@@ -272,10 +345,14 @@ type placement struct {
 func (p *Planner) placeIn(ci, oi int, best *placement) {
 	c := &p.couriers[ci]
 	o := &p.w.Orders[oi]
-	// No later than this must the courier reach the restaurant.
-	latest := o.PromisedBy - model.Travel(o.Pickup, o.Dropoff) + model.LateWindow
-	if c.planned >= c.capacity+p.p.Extra || c.at > o.PromisedBy ||
-		c.at+model.Travel(c.from, o.Pickup) > latest {
+	if c.over || c.at > o.PromisedBy || c.at >= c.end+p.p.Overrun || p.crowded(c, o) {
+		return
+	}
+	// No later than this must the courier leave the restaurant, however light
+	// the traffic.
+	fastest := p.w.Traffic.Fastest()
+	latest := o.PromisedBy - fastest*model.Blocks(o.Pickup, o.Dropoff) + model.LateWindow
+	if c.at+fastest*model.Blocks(c.from, o.Pickup) > latest {
 		return
 	}
 	n := len(c.seq)
@@ -291,8 +368,11 @@ func (p *Planner) placeIn(ci, oi int, best *placement) {
 	end := p.prefix[n]
 	for i := c.lock; i <= n; i++ {
 		w := p.prefix[i]
-		if w.t > o.PromisedBy {
+		if w.t > o.PromisedBy || w.t >= c.end+p.p.Overrun {
 			break // later positions are left for later still
+		}
+		if o.Scheduled && i < n && p.prefix[i+1].t < o.ReadyAt-p.p.Horizon {
+			continue // the courier is done with the next stop long before
 		}
 		if !p.step(c, &w, model.Stop{Order: oi, Pickup: true}) {
 			continue
@@ -303,17 +383,41 @@ func (p *Planner) placeIn(ci, oi int, best *placement) {
 		for j := i; ; j++ {
 			d := w
 			if p.step(c, &d, model.Stop{Order: oi}) && p.rest(c, &d, j, &end) {
-				score, cost := p.finish(&d)
+				score, cost := p.finish(c, &d)
 				if delta := score - c.score; delta > best.delta {
 					*best = placement{ci, i, j, delta, d.value - c.value, score, d.value, cost}
 				}
 			}
 			// Carry the order past the next stop of the plan.
-			if j == n || !p.step(c, &w, c.seq[j]) {
+			if j == n || !p.step(c, &w, c.seq[j]) || w.t > latest {
 				break
 			}
 		}
 	}
+}
+
+// crowded reports whether a plan already holds as many orders competing with this
+// one as it should. Orders wanted far apart in time do not compete.
+func (p *Planner) crowded(c *courierPlan, o *model.Order) bool {
+	limit := c.capacity + p.p.Extra
+	if c.planned < limit {
+		return false
+	}
+	if c.planned >= p.p.MaxPlan {
+		return true
+	}
+	near, scheduled := 0, o.Scheduled
+	for _, s := range c.seq {
+		x := &p.w.Orders[s.Order]
+		if !s.Pickup || x.Status != model.Placed {
+			continue
+		}
+		scheduled = scheduled || x.Scheduled
+		if gap := x.ReadyAt - o.ReadyAt; gap <= p.p.Horizon && gap >= -p.p.Horizon {
+			near++
+		}
+	}
+	return !scheduled || near >= limit
 }
 
 // rest walks the stops of the present plan from position j on. Once the courier is
@@ -323,7 +427,7 @@ func (p *Planner) rest(c *courierPlan, w *walk, j int, end *walk) bool {
 		if !p.step(c, w, c.seq[m]) {
 			return false
 		}
-		if was := &p.prefix[m+1]; w.t == was.t && w.load == was.load {
+		if was := &p.prefix[m+1]; w.t == was.t && w.load == was.load && w.atEnd == was.atEnd && w.late == was.late {
 			w.value += end.value - was.value
 			w.cost += end.cost - was.cost
 			w.t, w.pos = end.t, end.pos
@@ -372,23 +476,31 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 	p.couriers = p.couriers[:len(w.Couriers)]
 	claimed := map[int]int{} // undispatched order to the first courier planning it
 	var share float64
+	working := 0
 	for i := range p.couriers {
 		c, courier := &p.couriers[i], &w.Couriers[i]
 		*c = courierPlan{
 			at: now, from: courier.Location, capacity: courier.Capacity,
 			held: len(courier.Held), seq: c.seq[:0],
+			end: noEnd, onShift: courier.OnShift(now),
+		}
+		if s := courier.Shift; s != nil {
+			c.at, c.end, c.over = max(now, s.Start), s.End, now >= s.End
 		}
 		if len(courier.Route) > 0 && i != reporter {
 			c.at, c.lock = courier.LeftAt, 1
 		}
 		p.merge(c, i, claimed)
 		p.dropImpossible(c)
-		orders := c.held + c.planned
-		seats := 1 + p.p.LoadPerSeat*float64(c.capacity-1)
-		share += min(float64(orders)/seats, 1)
+		if p.working(courier, now) {
+			orders := c.held + c.planned
+			seats := 1 + p.p.LoadPerSeat*float64(c.capacity-1)
+			share += min(float64(orders)/seats, 1)
+			working++
+		}
 	}
-	if len(p.couriers) > 0 {
-		share /= float64(len(p.couriers))
+	if working > 0 {
+		share /= float64(working)
 	}
 	scarcity := min(max((share-p.p.BusyFloor)/(p.p.BusyFull-p.p.BusyFloor), 0), 1)
 	// Demand statistics lag: while couriers stand free their time has little
@@ -398,6 +510,12 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 	for i := range p.couriers {
 		p.rescore(&p.couriers[i])
 	}
+}
+
+// working reports whether a courier is on shift now or will be soon, and so
+// takes part in meeting the present demand.
+func (p *Planner) working(c *model.Courier, now int64) bool {
+	return c.Shift == nil || c.Shift.End > now && c.Shift.Start <= now+p.p.Window
 }
 
 // merge builds the working plan of a courier: the stored plan, with the stops of
@@ -429,27 +547,29 @@ func (p *Planner) merge(c *courierPlan, i int, claimed map[int]int) {
 // dropImpossible removes undispatched orders that the courier could no longer take
 // as planned, and plans that are not a pickup followed by a drop-off.
 func (p *Planner) dropImpossible(c *courierPlan) {
-	for k := 0; k < len(c.seq); k++ {
-		s := c.seq[k]
+	// How far each undispatched order is through "a pickup, then a drop-off".
+	const picked, whole, broken = 1, 2, 3
+	if p.pairs == nil {
+		p.pairs = map[int]uint8{}
+	}
+	clear(p.pairs)
+	for _, s := range c.seq {
 		if p.w.Orders[s.Order].Status != model.Placed {
 			continue
 		}
-		first := slices.IndexFunc(c.seq, func(x model.Stop) bool { return x.Order == s.Order })
-		if first == k {
-			pair := s.Pickup
-			count := 0
-			for _, x := range c.seq {
-				if x.Order == s.Order {
-					count++
-				}
-			}
-			if !pair || count != 2 || !slices.Contains(c.seq[k+1:], model.Stop{Order: s.Order}) {
-				c.seq = without(c.seq, s.Order)
-				k = -1
-				continue
-			}
+		switch seen := p.pairs[s.Order]; {
+		case s.Pickup && seen == 0:
+			p.pairs[s.Order] = picked
+		case !s.Pickup && seen == picked:
+			p.pairs[s.Order] = whole
+		default:
+			p.pairs[s.Order] = broken
 		}
 	}
+	// A courier whose shift has ended can be given nothing more.
+	c.seq = slices.DeleteFunc(c.seq, func(s model.Stop) bool {
+		return p.w.Orders[s.Order].Status == model.Placed && (c.over || p.pairs[s.Order] != whole)
+	})
 	for {
 		w := c.start()
 		bad := -1
@@ -491,7 +611,7 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 	if stats.Sharing == 0 {
 		stats.Sharing = int64(p.p.InitSharing / millionth)
 	}
-	work := model.Travel(o.Pickup, o.Dropoff) + stats.Deadhead
+	work := w.Traffic.Travel(o.Pickup, o.Dropoff, o.ReadyAt) + stats.Deadhead
 	stats.Add(model.Sample{At: now, Price: o.Price, Work: work})
 	stats.Pressure = int64(p.marketPrice(w, now) / millionth)
 
@@ -504,7 +624,11 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 		return false
 	}
 	added := best.cost - p.couriers[best.courier].cost
-	if best.gained <= p.pressure*added {
+	charge := p.pressure
+	if o.ReadyAt > now+p.p.Horizon {
+		charge *= p.p.Future
+	}
+	if best.gained <= charge*added {
 		return false
 	}
 	sharing := min(max(added/float64(max(work, 1)), 0.05), 2)
@@ -544,7 +668,13 @@ func (p *Planner) marketPrice(w *model.World, now int64) float64 {
 		return 0
 	}
 	span := max(now-oldest, p.p.MinWindow)
-	room := p.p.Capacity * float64(len(w.Couriers)) * float64(span)
+	couriers := 0
+	for i := range w.Couriers {
+		if p.working(&w.Couriers[i], now) {
+			couriers++
+		}
+	}
+	room := p.p.Capacity * float64(couriers) * float64(span)
 	slices.SortFunc(p.samples, func(a, b rated) int {
 		switch {
 		case a.density > b.density || a.density == b.density && a.work < b.work:

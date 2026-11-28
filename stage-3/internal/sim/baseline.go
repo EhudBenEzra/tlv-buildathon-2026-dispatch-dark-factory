@@ -6,7 +6,7 @@ import (
 	"dispatch/internal/model"
 )
 
-// Baseline is the starting policy of the stage 2 specification, written
+// Baseline is the starting policy of the stage 3 specification, written
 // independently of the production planner as the yardstick for it:
 //
 //   - a plan of stops per courier: the stops of its route, with a pickup and a
@@ -22,18 +22,32 @@ import (
 //     of its price;
 //   - at every request each courier with room is dispatched the planned orders
 //     whose pickups come first in its plan, and its route becomes the plan's stops
-//     for the orders it holds.
+//     for the orders it holds;
+//   - travel in a plan takes the rate in force when the courier would leave, and a
+//     courier whose report was late leaves its stop at the highest accepted at;
+//   - a plan starts no earlier than the courier's shift, and is impossible if the
+//     courier would leave for a pickup at or after the end of it;
+//   - no order is dispatched more than 1,800 seconds before its ready_at: a
+//     courier with room is dispatched the planned orders that are within that time,
+//     in plan order, passing over those that are not. Only a courier on shift is
+//     dispatched anything.
 //
 // A plan always begins with the next stop of a courier on its way, which is the
 // one stop that is already decided.
 type Baseline struct{}
+
+// dispatchAhead is how long before an order is ready it may be dispatched.
+const dispatchAhead = 1800
 
 // planValue walks a courier through a plan.
 func planValue(w *model.World, ci int, now int64, plan []model.Stop) (int64, bool) {
 	c := &w.Couriers[ci]
 	t, at := now, c.Location
 	if len(c.Route) > 0 {
-		t = c.LeftAt
+		t = c.LeftAt // the highest accepted at, after a late report
+	}
+	if c.Shift != nil {
+		t = max(t, c.Shift.Start)
 	}
 	onBoard := 0
 	for _, i := range c.Held {
@@ -45,10 +59,10 @@ func planValue(w *model.World, ci int, now int64, plan []model.Stop) (int64, boo
 	for _, s := range plan {
 		o := &w.Orders[s.Order]
 		place := o.Location(s.Pickup)
-		if s.Pickup && t > o.PromisedBy {
+		if s.Pickup && (t > o.PromisedBy || c.Shift != nil && t >= c.Shift.End) {
 			return 0, false
 		}
-		arrive := max(t+model.Travel(at, place), now)
+		arrive := max(t+w.Traffic.Travel(at, place, t), now)
 		if s.Pickup {
 			if onBoard++; onBoard > c.Capacity {
 				return 0, false
@@ -130,22 +144,32 @@ func (Baseline) Admit(w *model.World, now int64, idx int) bool {
 }
 
 // Dispatch implements model.Policy.
-func (Baseline) Dispatch(w *model.World, _ int64, _ model.Trigger, _ int) model.Decision {
+func (Baseline) Dispatch(w *model.World, now int64, _ model.Trigger, reporter int) model.Decision {
 	for len(w.Plan.Queues) < len(w.Couriers) {
 		w.Plan.Queues = append(w.Plan.Queues, nil)
 	}
 	var out model.Decision
 	for ci := range w.Couriers {
-		plan := complete(w, ci)
+		// A courier on its way keeps its next stop, so its plan begins with it.
+		var plan []model.Stop
+		if ci == reporter {
+			plan = complete(w, ci)
+		} else {
+			plan = onWay(w, ci)
+		}
 		if len(plan) == 0 {
 			continue
 		}
 		w.Plan.Queues[ci] = plan
 		c := &w.Couriers[ci]
 		room := c.Capacity - len(c.Held)
+		if !c.OnShift(now) {
+			room = 0
+		}
 		sent := map[int]bool{}
 		for _, s := range plan {
-			if room > 0 && s.Pickup && w.Orders[s.Order].Status == model.Placed {
+			if o := &w.Orders[s.Order]; room > 0 && s.Pickup && o.Status == model.Placed &&
+				o.ReadyAt-dispatchAhead <= now {
 				out.Dispatches = append(out.Dispatches, model.Assignment{Courier: ci, Order: s.Order})
 				sent[s.Order] = true
 				room--
