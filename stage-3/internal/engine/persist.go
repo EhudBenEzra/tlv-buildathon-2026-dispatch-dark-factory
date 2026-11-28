@@ -27,6 +27,7 @@ type record struct {
 	Deadhead int64               `json:"deadhead,omitempty"`
 	Pressure int64               `json:"pressure,omitempty"`
 	Sharing  int64               `json:"sharing,omitempty"`
+	Lag      int64               `json:"lag,omitempty"`
 	Reply    *idemRecord         `json:"reply"`
 }
 
@@ -107,6 +108,7 @@ func (r *replayer) apply(rec *record) error {
 	s.Plan.Stats.Deadhead = rec.Deadhead
 	s.Plan.Stats.Pressure = rec.Pressure
 	s.Plan.Stats.Sharing = rec.Sharing
+	s.Plan.Stats.Lag = rec.Lag
 	if rec.Reply != nil {
 		s.Replies = append(s.Replies, rec.Reply)
 	}

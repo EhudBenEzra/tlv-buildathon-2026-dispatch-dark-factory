@@ -130,6 +130,7 @@ func (e *Engine) persist(ch *changes, reply *idemRecord) {
 	rec.Deadhead = w.Plan.Stats.Deadhead
 	rec.Pressure = w.Plan.Stats.Pressure
 	rec.Sharing = w.Plan.Stats.Sharing
+	rec.Lag = w.Plan.Stats.Lag
 	frame, err := encodeFrame(frameRecord, &rec)
 	if err != nil {
 		// The state has changed and cannot be recorded; recover from disk.

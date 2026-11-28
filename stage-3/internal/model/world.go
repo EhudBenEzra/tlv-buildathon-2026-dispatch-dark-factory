@@ -40,6 +40,9 @@ type Stats struct {
 	Deadhead int64    `json:"deadhead"` // moving average of unproductive seconds per job
 	Pressure int64    `json:"pressure"` // policy-defined load signal, in millionths
 	Sharing  int64    `json:"sharing"`  // courier time an order adds relative to its own, in millionths
+	// Lag is a moving average of the seconds a courier waits at a stop for its
+	// report to get through, in 1/1024 s.
+	Lag int64 `json:"lag,omitempty"`
 }
 
 // Add appends a sample, overwriting the oldest one once the ring is full.

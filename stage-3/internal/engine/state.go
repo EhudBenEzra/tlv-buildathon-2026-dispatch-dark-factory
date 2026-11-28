@@ -264,7 +264,7 @@ func buildState(s *snapshot) (*state, error) {
 		}
 	}
 	stats := &w.Plan.Stats
-	if stats.Total < 0 || int64(len(stats.Samples)) != min(stats.Total, model.SampleCap) {
+	if stats.Total < 0 || stats.Lag < 0 || int64(len(stats.Samples)) != min(stats.Total, model.SampleCap) {
 		return nil, errors.New("invalid statistics")
 	}
 	return st, nil

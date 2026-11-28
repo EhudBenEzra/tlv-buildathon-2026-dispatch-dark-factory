@@ -19,6 +19,11 @@ const (
 // Dispatch implements model.Policy.
 func (p *Planner) Dispatch(w *model.World, now int64, trigger model.Trigger, reporter int) model.Decision {
 	w.Plan.Stats.Pressure = int64(p.marketPrice(w, now) / millionth)
+	if trigger == model.OnReport && reporter != model.NoIndex {
+		// A report accepted after the day has moved on waited that long.
+		lag := min(max(now-w.Couriers[reporter].ReportedAt, 0), maxLag)
+		w.Plan.Stats.Lag = (w.Plan.Stats.Lag*63 + lag*lagUnit) / 64
+	}
 	p.load(w, now, reporter)
 	p.work = p.p.EventWork
 	if trigger == model.OnTick {

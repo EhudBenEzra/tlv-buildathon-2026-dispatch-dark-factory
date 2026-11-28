@@ -66,6 +66,8 @@ type Params struct {
 	MaxPlan int     // orders a plan may hold in all, however far apart
 	Future  float64 // share of the price of time charged to orders beyond the horizon
 
+	LagWeight float64 // share of the usual report delay assumed after every stop
+
 	Overrun  int64 // how long after its shift a courier may set out for a pickup
 	Handover int64 // how long before its end a courier is given what its plan holds
 
@@ -100,11 +102,12 @@ func Default() Params {
 		EndWeight:    1.0,
 		EndNearest:   12,
 		Lead:         400,
-		Early:        180,
+		Early:        420,
 		Horizon:      1800,
 		MaxPlan:      40,
-		Future:       1.0,
-		Overrun:      900,
+		Future:       0.6,
+		LagWeight:    1.2,
+		Overrun:      1800,
 		Handover:     90,
 		TickWork:     120_000,
 		EventWork:    20_000,
@@ -113,7 +116,11 @@ func Default() Params {
 	}
 }
 
-const millionth = 1e-6
+const (
+	millionth = 1e-6
+	lagUnit   = 1024 // parts of a second in which the report delay is averaged
+	maxLag    = 1800 // longest delay counted in the average
+)
 
 // noEnd stands for the end of the shift of a courier that has none: later than
 // any time, with room to add to it.
@@ -127,6 +134,7 @@ type Planner struct {
 	// Buffers of the current call.
 	w        *model.World
 	now      int64
+	lag      int64   // seconds a courier is assumed to wait at a stop it has made
 	rate     float64 // price of a courier second
 	pressure float64 // the part of it that demand causes
 	couriers []courierPlan
@@ -233,8 +241,9 @@ func (p *Planner) step(c *courierPlan, w *walk, s model.Stop) bool {
 		w.value += float64(model.DeliveredValue(o.Price, o.PromisedBy, arrive))
 		w.load--
 	}
-	w.cost += float64(drive) + p.p.WaitWeight*float64(leave-arrive)
-	w.t, w.pos = leave, place
+	// Where reports are often late, so is the courier's departure.
+	w.cost += float64(drive+p.lag) + p.p.WaitWeight*float64(leave-arrive)
+	w.t, w.pos = leave+p.lag, place
 	return true
 }
 
@@ -470,6 +479,7 @@ func without(seq []model.Stop, oi int) []model.Stop {
 // route's order, and orders it could no longer deliver are left out.
 func (p *Planner) load(w *model.World, now int64, reporter int) {
 	p.w, p.now = w, now
+	p.lag = int64(p.p.LagWeight * float64(w.Plan.Stats.Lag) / lagUnit)
 	p.surveyMap()
 	for len(w.Plan.Queues) < len(w.Couriers) {
 		w.Plan.Queues = append(w.Plan.Queues, nil)

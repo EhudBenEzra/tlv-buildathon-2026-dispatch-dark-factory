@@ -1,15 +1,18 @@
 package api_test
 
-// testdata holds a document exported in the middle of a day by the stage 1
-// service itself, with every response that service had sent and what its reads
-// showed along the way. cmd/upgradecheck -fixture writes it from a running
-// stage 1 container.
+// testdata holds documents exported in the middle of a day by the services of the
+// earlier stages themselves, each with every response sent until then, what the
+// reads showed along the way and, for stage 2, when the courier apps expect each
+// order under way to arrive: a stage 1 day, a stage 2 day with couriers of every
+// capacity, and a stage 2 day that had begun in stage 1. cmd/upgradecheck
+// -fixture writes them from running containers.
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -26,6 +29,7 @@ type stage1History struct {
 	}
 	Orders, Ledger, Couriers []map[string]any
 	Summary                  map[string]any
+	ETA                      map[string]int64
 }
 
 // plain re-reads JSON with ordinary numbers, as the history was read.
@@ -67,9 +71,10 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		}
 		return all
 	}
-	// earlier removes from an order what the stage 1 service did not say of it,
+	// earlier removes from an order what the earlier service did not say of it,
 	// checking that it says nothing there: nothing was scheduled, and only an
-	// order under way has an estimate.
+	// order under way has an estimate, which must be the courier apps' own where
+	// the history knows it.
 	earlier := func(o map[string]any, live bool) map[string]any {
 		t.Helper()
 		underway := live && (o["status"] == "dispatched" || o["status"] == "picked_up")
@@ -78,6 +83,10 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		}
 		if v, ok := o["eta"]; !ok || (v != nil) != underway {
 			t.Fatalf("%s: eta of %v", when, o)
+		}
+		if want, known := h.ETA[o["order_id"].(string)]; live && underway && h.ETA != nil &&
+			(!known || o["eta"] != float64(want)) {
+			t.Fatalf("%s: eta of %v, the courier apps expect %d", when, o, want)
 		}
 		delete(o, "scheduled_for")
 		delete(o, "eta")
@@ -100,6 +109,10 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		for k, v := range old {
 			same("courier "+k, c[k], v)
 		}
+		same("shift", c["shift"], nil)
+		if _, later := old["capacity"]; later {
+			continue
+		}
 		stop := func(action string) any { return map[string]any{"order_id": old["order_id"], "action": action} }
 		ids, route := []any{}, []any{}
 		switch old["status"] {
@@ -108,7 +121,6 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		case "to_dropoff":
 			ids, route = []any{old["order_id"]}, []any{stop("dropoff")}
 		}
-		same("shift", c["shift"], nil)
 		same("capacity", c["capacity"], float64(1))
 		same("order_ids", c["order_ids"], ids)
 		same("route", c["route"], route)
@@ -122,19 +134,111 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 	}
 }
 
+// loadFixture reads the document and the history of an earlier service.
+func loadFixture(t *testing.T, name string) (string, *stage1History) {
+	t.Helper()
+	document, err := os.ReadFile("testdata/" + name + "-export.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile("testdata/" + name + "-history.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &stage1History{}
+	if err := json.Unmarshal(data, h); err != nil {
+		t.Fatal(err)
+	}
+	return string(document), h
+}
+
+func TestImportOfStage2Export(t *testing.T) {
+	for _, name := range []string{"stage2", "stage2-mixed"} {
+		t.Run(name, func(t *testing.T) {
+			document, h := loadFixture(t, name)
+			if len(h.Exchanges) == 0 || len(h.Moments) == 0 || len(h.Ledger) == 0 || len(h.ETA) == 0 {
+				t.Fatal("the fixture does not cover a day in progress")
+			}
+			s := newService(t)
+			if r := s.do("POST", "/_test/import", "", "", document); r.status != 204 {
+				t.Fatalf("import: %d %s", r.status, r.raw)
+			}
+			s.checkUpgraded(h, "imported")
+			s.restart()
+			s.checkUpgraded(h, "after a restart")
+			target := s.importFrom()
+			target.checkUpgraded(h, "after a further export and import")
+			target.restart()
+			target.checkUpgraded(h, "after that and a restart")
+			target.checkContinues(h)
+		})
+	}
+}
+
+// checkContinues has every courier under way report its next stop: first with an
+// at before its last report of the earlier service, which is stale, then as late
+// as can be: with the time of that last report or of the dispatch, which is
+// accepted and changes the highest accepted at by nothing.
+func (s *service) checkContinues(h *stage1History) {
+	t := s.t
+	t.Helper()
+	tokens := map[string]string{}
+	for _, x := range h.Exchanges {
+		if id, ok := strings.CutPrefix(x.Path, "/couriers/"); ok {
+			tokens[strings.TrimSuffix(id, "/reports")] = x.Token
+		}
+	}
+	now := int64(h.Summary["at"].(float64))
+	last := map[string]int64{}
+	for _, o := range h.Orders {
+		for _, field := range []string{"picked_up_at", "delivered_at"} {
+			if at, ok := o[field].(float64); ok {
+				id := o["courier_id"].(string)
+				last[id] = max(last[id], int64(at))
+			}
+		}
+	}
+	refused, accepted := 0, 0
+	for _, c := range h.Couriers {
+		id := c["courier_id"].(string)
+		route := c["route"].([]any)
+		if len(route) == 0 || tokens[id] == "" {
+			continue
+		}
+		stop := route[0].(map[string]any)
+		order := plain(t, s.get("/orders/"+stop["order_id"].(string), "ops").raw)
+		event, earliest := "delivered", last[id]
+		if stop["action"] == "pickup" {
+			event = "picked_up"
+			earliest = max(earliest, int64(order["dispatched_at"].(float64)))
+		}
+		report := func(at int64) reply {
+			return s.post("/couriers/"+id+"/reports", tokens[id],
+				fmt.Sprintf(`{"event":%q,"order_id":%q,"at":%d}`, event, order["order_id"], at))
+		}
+		if earliest > 0 {
+			expect(t, report(earliest-1), 409, "stale_time")
+			refused++
+		}
+		at := max(earliest, int64(order["ready_at"].(float64)))
+		if at > now {
+			continue
+		}
+		r := report(at)
+		expect(t, r, 200, "")
+		accepted++
+		after := plain(t, s.get("/orders/"+order["order_id"].(string), "ops").raw)
+		if after[event+"_at"] != float64(at) || plain(t, s.get("/summary", "ops").raw)["at"] != float64(now) {
+			t.Fatalf("after a late report at %d: %v", at, after)
+		}
+	}
+	if refused == 0 || accepted == 0 {
+		t.Fatalf("%d reports refused, %d accepted", refused, accepted)
+	}
+}
+
 func TestImportOfStage1Export(t *testing.T) {
-	document, err := os.ReadFile("testdata/stage1-export.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile("testdata/stage1-history.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var h stage1History
-	if err := json.Unmarshal(data, &h); err != nil {
-		t.Fatal(err)
-	}
+	document, h := loadFixture(t, "stage1")
 	busy := map[any]int{}
 	for _, c := range h.Couriers {
 		busy[c["status"]]++
@@ -144,16 +248,16 @@ func TestImportOfStage1Export(t *testing.T) {
 	}
 
 	s := newService(t)
-	if r := s.do("POST", "/_test/import", "", "", string(document)); r.status != 204 {
+	if r := s.do("POST", "/_test/import", "", "", document); r.status != 204 {
 		t.Fatalf("import: %d %s", r.status, r.raw)
 	}
-	s.checkUpgraded(&h, "imported")
+	s.checkUpgraded(h, "imported")
 	s.restart()
-	s.checkUpgraded(&h, "after a restart")
+	s.checkUpgraded(h, "after a restart")
 	target := s.importFrom()
-	target.checkUpgraded(&h, "after a further export and import")
+	target.checkUpgraded(h, "after a further export and import")
 	target.restart()
-	target.checkUpgraded(&h, "after that and a restart")
+	target.checkUpgraded(h, "after that and a restart")
 
 	// The day goes on: a courier on its way finishes with the pay of its one leg.
 	for _, c := range h.Couriers {

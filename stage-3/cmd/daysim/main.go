@@ -3,6 +3,7 @@
 // is checked against the dispatch, route and payment rules.
 //
 //	go run ./cmd/daysim -seeds 5
+//	go run ./cmd/daysim -suite conditions -seeds 5
 //	go run ./cmd/daysim -seeds 3 -only full -set Alpha=1.2,Lead=60
 package main
 
@@ -25,17 +26,21 @@ func main() {
 	first := flag.Uint64("first", 1, "first seed")
 	only := flag.String("only", "", "run only scenarios whose name contains one of these comma separated parts")
 	set := flag.String("set", "", "override planner parameters, e.g. Alpha=1.2,Lead=60")
-	holdout := flag.Bool("holdout", false, "run the scenarios that played no part in tuning")
+	suite := flag.String("suite", "plain", "plain, holdout, conditions or unseen")
 	flag.Parse()
 
 	params := planner.Default()
 	if err := override(&params, *set); err != nil {
 		log.Fatal(err)
 	}
-	all := sim.Scenarios()
-	if *holdout {
-		all = sim.Holdout()
+	suites := map[string]func() []sim.Scenario{
+		"plain": sim.Scenarios, "holdout": sim.Holdout, "conditions": sim.Conditions, "unseen": sim.Unseen,
 	}
+	pick, ok := suites[*suite]
+	if !ok {
+		log.Fatalf("unknown suite %q", *suite)
+	}
+	all := pick()
 	var scenarios []sim.Scenario
 	for _, s := range all {
 		for _, part := range strings.Split(*only, ",") {

@@ -220,3 +220,82 @@ func Holdout() []Scenario {
 		{Name: "small-day-cap1", Restaurants: 10, Couriers: 6, Orders: 250, Day: 6 * 3600, Area: 60, Radius: 20, Seats: one},
 	}
 }
+
+// Conditions is the set of days with what stage 3 adds: traffic, shifts,
+// scheduled orders and late reports, one at a time and together.
+func Conditions() []Scenario {
+	const day = 12 * 3600
+	base := func(name string, couriers, orders int) Scenario {
+		return Scenario{Name: name, Restaurants: 80, Couriers: couriers, Orders: orders, Day: day,
+			Area: 120, Radius: 30, Seats: mixed}
+	}
+	with := func(s Scenario, change func(*Scenario)) Scenario {
+		change(&s)
+		return s
+	}
+	return []Scenario{
+		with(base("traffic-rush", 20, 700), func(s *Scenario) { s.Traffic = "rush" }),
+		with(base("traffic-heavy", 60, 2000), func(s *Scenario) { s.Traffic = "heavy"; s.Seats = three }),
+		with(base("traffic-quick", 30, 2400), func(s *Scenario) { s.Traffic = "quick" }),
+		with(base("traffic-minutely", 50, 2000), func(s *Scenario) { s.Traffic = "minutely"; s.Seats = two }),
+		with(base("shifts-halves", 60, 2000), func(s *Scenario) { s.Shifts = "halves" }),
+		with(base("shifts-staggered", 60, 2000), func(s *Scenario) { s.Shifts = "staggered"; s.Seats = one }),
+		with(base("shifts-short", 80, 2000), func(s *Scenario) { s.Shifts = "short" }),
+		with(base("shifts-peaks", 60, 2500), func(s *Scenario) { s.Shifts = "peaks"; s.Peaks = true }),
+		with(base("shifts-mixed-few", 8, 300), func(s *Scenario) { s.Shifts = "mixed" }),
+		with(base("shifts-gap", 30, 900), func(s *Scenario) { s.Shifts = "gap"; s.Seats = four }),
+		with(base("scheduled-20", 30, 1800), func(s *Scenario) { s.Scheduled = 0.2 }),
+		with(base("scheduled-50", 40, 2400), func(s *Scenario) { s.Scheduled = 0.5; s.Peaks = true }),
+		with(base("scheduled-all", 30, 1500), func(s *Scenario) { s.Scheduled = 1 }),
+		with(base("late-30", 30, 1500), func(s *Scenario) { s.Late = 0.3 }),
+		with(base("late-most", 20, 800), func(s *Scenario) { s.Late = 0.8; s.LateMax = 1800 }),
+		with(base("all-mid", 60, 2500), func(s *Scenario) {
+			s.Traffic, s.Shifts, s.Scheduled, s.Late = "rush", "staggered", 0.3, 0.2
+		}),
+		with(base("all-full", 200, 5000), func(s *Scenario) {
+			s.Restaurants, s.Area, s.Radius, s.Peaks = 300, 300, 40, true
+			s.Traffic, s.Shifts, s.Scheduled, s.Late = "rush", "mixed", 0.25, 0.15
+		}),
+		with(base("all-tight", 20, 1500), func(s *Scenario) {
+			s.Traffic, s.Shifts, s.Scheduled, s.Late = "heavy", "halves", 0.3, 0.2
+		}),
+		with(base("all-light", 100, 1000), func(s *Scenario) {
+			s.Traffic, s.Shifts, s.Scheduled, s.Late = "quick", "staggered", 0.3, 0.1
+		}),
+		with(base("all-tiny", 4, 90), func(s *Scenario) {
+			s.Restaurants, s.Day, s.Area, s.Radius = 6, 6*3600, 60, 20
+			s.Traffic, s.Shifts, s.Scheduled, s.Late = "rush", "halves", 0.3, 0.2
+		}),
+	}
+}
+
+// Unseen is a second set of such days that played no part in tuning.
+func Unseen() []Scenario {
+	const day = 10 * 3600
+	return []Scenario{
+		{Name: "two-couriers-shifts", Restaurants: 4, Couriers: 2, Orders: 150, Day: day, Area: 40, Radius: 15,
+			Seats: three, Shifts: "halves"},
+		{Name: "ramp-wide", Restaurants: 200, Couriers: 100, Orders: 3000, Day: day, Area: 300, Radius: 40,
+			Seats: mixed, Traffic: "ramp"},
+		{Name: "scheduled-peaks-cap1", Restaurants: 80, Couriers: 60, Orders: 1500, Day: day, Area: 120, Radius: 30,
+			Peaks: true, Scheduled: 0.6, Ahead: 3600},
+		{Name: "scheduled-far", Restaurants: 40, Couriers: 30, Orders: 1500, Day: day, Area: 100, Radius: 30,
+			Seats: mixed, Scheduled: 0.7, Ahead: 8 * 3600},
+		{Name: "short-shifts-heavy", Restaurants: 200, Couriers: 120, Orders: 4000, Day: day, Area: 150, Radius: 30,
+			Seats: mixed, Shifts: "short", Traffic: "heavy"},
+		{Name: "all-minutely-full", Restaurants: 300, Couriers: 150, Orders: 5000, Day: day, Area: 250, Radius: 40,
+			Seats: mixed, Shifts: "mixed", Traffic: "minutely", Scheduled: 0.2, Late: 0.3},
+		{Name: "all-overload", Restaurants: 100, Couriers: 40, Orders: 3000, Day: day, Area: 150, Radius: 0,
+			Seats: two, Peaks: true, Shifts: "peaks", Traffic: "rush", Scheduled: 0.15, Late: 0.1},
+		{Name: "all-downtown", Restaurants: 300, Couriers: 60, Orders: 5000, Day: day, Area: 50, Radius: 15,
+			Seats: mixed, Peaks: true, Shifts: "staggered", Traffic: "rush", Scheduled: 0.3, Late: 0.1},
+		{Name: "gap-scheduled", Restaurants: 30, Couriers: 20, Orders: 700, Day: day, Area: 80, Radius: 25,
+			Seats: mixed, Shifts: "gap", Scheduled: 0.5},
+		{Name: "late-long-cap4", Restaurants: 60, Couriers: 30, Orders: 1500, Day: day, Area: 100, Radius: 30,
+			Seats: four, Late: 0.5, LateMax: 3600},
+		{Name: "skewed-all", Restaurants: 100, Couriers: 40, Orders: 2000, Day: day, Area: 200, Radius: 40,
+			Seats: mixed, SkewPrices: true, Shifts: "mixed", Traffic: "ramp", Scheduled: 0.3, Late: 0.1},
+		{Name: "burst-short-shifts", Restaurants: 60, Couriers: 90, Orders: 1500, Day: 3 * 3600, Area: 100, Radius: 30,
+			Seats: two, Shifts: "short", Scheduled: 0.2},
+	}
+}
