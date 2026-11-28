@@ -38,6 +38,56 @@ func TestRulesAndBaseline(t *testing.T) {
 	}
 }
 
+// scaled is a scenario with at most the given number of orders, its couriers and
+// restaurants reduced in proportion.
+func scaled(s sim.Scenario, orders int) sim.Scenario {
+	if s.Orders > orders {
+		s.Couriers = max(s.Couriers*orders/s.Orders, 2)
+		s.Restaurants = max(s.Restaurants*orders/s.Orders, 3)
+		s.Day = max(s.Day*int64(orders)/int64(s.Orders), 4*3600)
+		s.Orders = orders
+	}
+	return s
+}
+
+// TestConditionsRulesAndBaseline plays small days with traffic, shifts, scheduled
+// orders and late reports under both policies. Every response is checked against
+// the rules, every estimate of an order under way against the apps own, and over
+// the days of each shape the planner must not end behind the starting policy.
+func TestConditionsRulesAndBaseline(t *testing.T) {
+	scenarios := append(sim.Conditions(), sim.Unseen()...)
+	if testing.Short() {
+		scenarios = scenarios[len(scenarios)-4:]
+	}
+	for _, s := range scenarios {
+		s = scaled(s, 600)
+		t.Run(s.Name, func(t *testing.T) {
+			t.Parallel()
+			var base, mine sim.Result
+			late := 0
+			for seed := uint64(1); seed <= 4; seed++ {
+				day := s.Generate(seed)
+				b, err := sim.RunChecked(day, engine.NewVolatile(sim.Baseline{}), 25)
+				if err != nil {
+					t.Fatalf("seed %d, starting policy: %v", seed, err)
+				}
+				o, err := sim.RunChecked(day, engine.NewVolatile(ours()), 25)
+				if err != nil {
+					t.Fatalf("seed %d: %v", seed, err)
+				}
+				base.Value, mine.Value = base.Value+b.Value, mine.Value+o.Value
+				late += o.Late
+			}
+			if mine.Value < base.Value {
+				t.Errorf("planner %d is behind the baseline %d", mine.Value, base.Value)
+			}
+			if s.Late > 0 && late == 0 {
+				t.Error("no report arrived late")
+			}
+		})
+	}
+}
+
 func TestDeterministic(t *testing.T) {
 	day := sim.Scenarios()[1].Generate(7)
 	first, err := sim.Run(day, ours())
@@ -113,16 +163,24 @@ func (s *interrupted) Tick(c engine.Call, b engine.TickBody, e *engine.Error) en
 }
 
 // TestRestartsAndImportsDoNotChangeDecisions plays a busy day twice, once
-// undisturbed, and expects the same outcome.
+// undisturbed, and expects the same outcome: a plain day, and one with traffic,
+// shifts, scheduled orders and late reports.
 func TestRestartsAndImportsDoNotChangeDecisions(t *testing.T) {
-	var day sim.Day
-	for _, s := range sim.Holdout() {
-		if s.Name == "short-hops" {
+	for _, s := range append(sim.Holdout(), sim.Conditions()...) {
+		switch s.Name {
+		case "short-hops":
 			s.Orders = 900
 			s.Day = 3 * 3600
-			day = s.Generate(5)
+		case "all-mid":
+			s = scaled(s, 900)
+		default:
+			continue
 		}
+		t.Run(s.Name, func(t *testing.T) { undisturbed(t, s.Generate(5)) })
 	}
+}
+
+func undisturbed(t *testing.T, day sim.Day) {
 	want, err := sim.Run(day, ours())
 	if err != nil {
 		t.Fatal(err)
@@ -136,7 +194,8 @@ func TestRestartsAndImportsDoNotChangeDecisions(t *testing.T) {
 	if err := service.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got.Value != want.Value || got.Accepted != want.Accepted || got.Delivered != want.Delivered || got.OnTime != want.OnTime {
+	if got.Value != want.Value || got.Accepted != want.Accepted || got.Delivered != want.Delivered ||
+		got.OnTime != want.OnTime || got.Requests != want.Requests {
 		t.Fatalf("disturbed day: %+v\nundisturbed: %+v", got, want)
 	}
 	if want.Accepted == want.Orders {

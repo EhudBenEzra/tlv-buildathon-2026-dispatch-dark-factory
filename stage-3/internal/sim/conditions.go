@@ -14,6 +14,7 @@ import (
 //	"quick"    faster than usual, very fast at night
 //	"ramp"     steadily slower as the day goes on
 //	"minutely" a new random rate every minute
+//	"secondly" a new rate every second of the day, the longest table of use
 func trafficProfile(name string, day int64, seed uint64) []model.Rate {
 	at := func(share float64) int64 { return int64(share * float64(day)) }
 	switch name {
@@ -41,6 +42,12 @@ func trafficProfile(name string, day int64, seed uint64) []model.Rate {
 		var out []model.Rate
 		for t := int64(0); t < day+7200; t += 60 {
 			out = append(out, model.Rate{From: t, SecondsPerBlock: int64(10 + r.IntN(31))})
+		}
+		return out
+	case "secondly":
+		var out []model.Rate
+		for t := range day + 7200 {
+			out = append(out, model.Rate{From: t, SecondsPerBlock: 10 + (t/600+t%7)%25})
 		}
 		return out
 	default:

@@ -3,6 +3,8 @@
 //
 //	loadtest -url http://localhost:8080 -scenario full-local
 //	loadtest -url ... -burst            every order placed at once
+//	loadtest -url ... -traffic secondly -shifts mixed -scheduled 0.5 -late 0.2
+//	loadtest -url ... -storm 600        ticks in flight together against the backlog
 //	loadtest -url ... -crash            expects the service to be killed during the
 //	                                    run; once it answers again, checks that
 //	                                    everything acknowledged is still there
@@ -119,9 +121,14 @@ type courier struct {
 	arrival  int64
 }
 
+// travel is the time of a trip started at time at on this day.
+func (r *run) travel(a, b model.Location, at int64) int64 { return r.traffic.Travel(a, b, at) }
+
 type run struct {
 	c        *client
 	day      sim.Day
+	traffic  model.Traffic
+	late     float64 // share of reports sent with the earlier time the stop was made
 	mu       sync.Mutex
 	couriers []courier
 	drops    map[string]model.Location
@@ -130,6 +137,7 @@ type run struct {
 	orders   []string
 	keys     atomic.Int64
 	counts   map[int]int
+	storm    int
 }
 
 func (r *run) key() string { return "k" + strconv.FormatInt(r.keys.Add(1), 10) }
@@ -137,8 +145,12 @@ func (r *run) key() string { return "k" + strconv.FormatInt(r.keys.Add(1), 10) }
 func (r *run) place(i int, at int64) {
 	o := r.day.Orders[i]
 	rest := r.day.Reset.Restaurants[o.Restaurant]
-	body := fmt.Sprintf(`{"restaurant_id":%q,"dropoff":{"x":%d,"y":%d},"price":%d,"at":%d}`,
-		rest.ID, o.Dropoff.X, o.Dropoff.Y, o.Price, at)
+	wanted := ""
+	if o.Scheduled {
+		wanted = fmt.Sprintf(`,"scheduled_for":%d`, at+rest.PrepSeconds+o.Ahead)
+	}
+	body := fmt.Sprintf(`{"restaurant_id":%q,"dropoff":{"x":%d,"y":%d},"price":%d,"at":%d%s}`,
+		rest.ID, o.Dropoff.X, o.Dropoff.Y, o.Price, at, wanted)
 	status, data, ok := r.c.do(request{"order", "POST", "/orders", "tu1", r.key(), body})
 	if !ok {
 		return
@@ -184,7 +196,7 @@ func (r *run) head(ci int, route []engine.StopView, at int64) {
 	}
 	r.mu.Unlock()
 	c.heading, c.underway = next, true
-	c.arrival = max(at+model.SecondsBlock*model.Blocks(c.location, place), ready)
+	c.arrival = max(at+r.travel(c.location, place, at), ready)
 }
 
 // drive makes one courier report every stop it reaches by the end of the window.
@@ -196,7 +208,13 @@ func (r *run) drive(ci int, end int64) {
 		if c.heading.Action == engine.ActionPickup {
 			event = engine.EventPickedUp
 		}
-		body := fmt.Sprintf(`{"event":%q,"order_id":%q,"at":%d}`, event, c.heading.OrderID, end)
+		when := end
+		if rand.Float64() < r.late {
+			// The app had no signal: it reports the time the stop was made,
+			// which other requests have by now overtaken.
+			when = c.arrival
+		}
+		body := fmt.Sprintf(`{"event":%q,"order_id":%q,"at":%d}`, event, c.heading.OrderID, when)
 		status, data, ok := r.c.do(request{"report", "POST", "/couriers/" + seed.ID + "/reports", seed.Token, r.key(), body})
 		if !ok {
 			return
@@ -238,7 +256,7 @@ func (r *run) read(n int, accepted int64) {
 	get := func(kind, path, token string) {
 		r.c.do(request{kind: kind, method: "GET", path: path, token: token})
 	}
-	switch n % 9 {
+	switch n % 11 {
 	case 0:
 		get("summary", "/summary", "ops")
 	case 1:
@@ -254,6 +272,11 @@ func (r *run) read(n int, accepted int64) {
 		get("courier", "/couriers/"+c.ID, c.Token)
 	case 6, 7:
 		get("couriers", "/couriers", "ops")
+	case 8:
+		// Orders under way carry estimates.
+		get("list-eta", "/orders?status=picked_up&limit=200", "ops")
+	case 9:
+		get("list-eta", "/orders?status=dispatched&limit=200", "ops")
 	default:
 		r.mu.Lock()
 		var id string
@@ -323,6 +346,20 @@ func (r *run) play(window int64, reads int, burst bool) {
 		}
 		wg.Wait()
 		burst = false
+		// Ticks crowd in at a few moments, with the whole backlog there is.
+		if r.storm > 0 && (at == window || at == 4*window || at == 40*window || at == 150*window) {
+			start := time.Now()
+			var ticks sync.WaitGroup
+			for range r.storm {
+				ticks.Add(1)
+				go func() {
+					defer ticks.Done()
+					r.tick(at)
+				}()
+			}
+			ticks.Wait()
+			fmt.Printf("%d ticks at %d took %s\n", r.storm, at, time.Since(start).Round(time.Millisecond))
+		}
 		if next == len(r.day.Orders) && busy == 0 && at > r.day.Orders[len(r.day.Orders)-1].At+7200 {
 			return
 		}
@@ -443,14 +480,19 @@ func resetBody(d engine.ResetBody) string {
 		Location model.Location `json:"location"`
 		Token    string         `json:"token"`
 		Capacity int            `json:"capacity,omitempty"`
+		Shift    *model.Shift   `json:"shift,omitempty"`
 	}
 	var couriers []seed
 	for _, c := range d.Couriers {
-		couriers = append(couriers, seed{c.ID, c.Location, c.Token, c.Capacity})
+		couriers = append(couriers, seed{c.ID, c.Location, c.Token, c.Capacity, c.Shift})
 	}
-	data, err := json.Marshal(map[string]any{
+	body := map[string]any{
 		"restaurants": d.Restaurants, "couriers": couriers, "customers": d.Customers, "ops_token": d.OpsToken,
-	})
+	}
+	if d.Traffic != nil {
+		body["traffic"] = d.Traffic
+	}
+	data, err := json.Marshal(body)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -467,16 +509,34 @@ func main() {
 	burst := flag.Bool("burst", false, "place every order in the first window")
 	capacity := flag.Int("capacity", 0, "capacity of every courier, 0 to keep the scenario mix")
 	crash := flag.Bool("crash", false, "wait for the service to be killed and verify it afterwards")
+	traffic := flag.String("traffic", "", "traffic profile instead of the scenario's")
+	shifts := flag.String("shifts", "", "shift pattern instead of the scenario's")
+	scheduled := flag.Float64("scheduled", -1, "share of scheduled orders instead of the scenario's")
+	late := flag.Float64("late", -1, "share of late reports instead of the scenario's")
+	storm := flag.Int("storm", 0, "ticks to send together at four moments of the day")
 	flag.Parse()
 
 	var scenario sim.Scenario
-	for _, s := range append(sim.Scenarios(), sim.Holdout()...) {
+	all := append(append(sim.Scenarios(), sim.Holdout()...), append(sim.Conditions(), sim.Unseen()...)...)
+	for _, s := range all {
 		if s.Name == *name {
 			scenario = s
 		}
 	}
 	if scenario.Name == "" {
 		log.Fatalf("unknown scenario %q", *name)
+	}
+	if *traffic != "" {
+		scenario.Traffic = *traffic
+	}
+	if *shifts != "" {
+		scenario.Shifts = *shifts
+	}
+	if *scheduled >= 0 {
+		scenario.Scheduled = *scheduled
+	}
+	if *late >= 0 {
+		scenario.Late = *late
 	}
 	c := &client{
 		base:  *base,
@@ -488,6 +548,11 @@ func main() {
 		c: c, day: scenario.Generate(*seed), counts: map[int]int{},
 		drops: map[string]model.Location{}, pickups: map[string]model.Location{}, ready: map[string]int64{},
 	}
+	table, err := model.NewTraffic(r.day.Reset.Traffic)
+	if err != nil {
+		log.Fatal(err)
+	}
+	r.traffic, r.late, r.storm = table, scenario.Late, *storm
 	for i := range r.day.Reset.Couriers {
 		if *capacity > 0 {
 			r.day.Reset.Couriers[i].Capacity = *capacity

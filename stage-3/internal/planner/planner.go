@@ -64,7 +64,7 @@ type Params struct {
 	Early   int64   // seconds a courier sets out for a scheduled order before it must
 	Horizon int64   // how far apart in ready time two orders still compete for a plan
 	MaxPlan int     // orders a plan may hold in all, however far apart
-	Future  float64 // share of the price of time charged to orders beyond the horizon
+	Future  float64 // share of the price of time charged to orders scheduled beyond the horizon
 
 	LagWeight float64 // share of the usual report delay assumed after every stop
 
@@ -105,7 +105,7 @@ func Default() Params {
 		Early:        420,
 		Horizon:      1800,
 		MaxPlan:      40,
-		Future:       0.6,
+		Future:       0.5,
 		LagWeight:    1.2,
 		Overrun:      1800,
 		Handover:     90,
@@ -639,8 +639,8 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 	}
 	added := best.cost - p.couriers[best.courier].cost
 	charge := p.pressure
-	if o.ReadyAt > now+p.p.Horizon {
-		charge *= p.p.Future
+	if o.Scheduled && o.ReadyAt > now+p.p.Horizon {
+		charge *= p.p.Future // it is for a time whose demand is not known yet
 	}
 	if best.gained <= charge*added {
 		return false
