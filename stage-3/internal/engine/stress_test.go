@@ -13,11 +13,17 @@ import (
 	"dispatch/internal/planner"
 )
 
-// TestDegenerateDaysStayFast drives shapes that no courier app produces but a
+// mostStops bounds the stops one call may evaluate against a full day of orders:
+// the re-planning limit of a tick and the walks every call needs on top of it.
+var mostStops = int64(planner.Default().TickWork) + 80_000
+
+// TestDegenerateDaysStayCheap drives shapes that no courier app produces but a
 // client may: a full day's orders at one instant, no distances at all, couriers
 // that never report, and a clock that jumps far past every promise. No single
-// call may take long, and the rules still hold.
-func TestDegenerateDaysStayFast(t *testing.T) {
+// call may make the policy work much, and the rules still hold. How long a call
+// takes depends on the machine and what else it is doing; the number of stops the
+// policy evaluates in it does not.
+func TestDegenerateDaysStayCheap(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long")
 	}
@@ -33,7 +39,8 @@ func TestDegenerateDaysStayFast(t *testing.T) {
 		{"compact, steady", 30, 600, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := engine.NewVolatile(planner.New(planner.Default()))
+			policy := planner.New(planner.Default())
+			e := engine.NewVolatile(policy)
 			var body engine.ResetBody
 			body.OpsToken = "ops"
 			body.Customers = []model.Customer{{ID: "u", Token: "tu"}}
@@ -50,12 +57,16 @@ func TestDegenerateDaysStayFast(t *testing.T) {
 				t.Fatalf("reset: %s", r.Body)
 			}
 			var slowest time.Duration
-			var slowestCall string
+			var slowestCall, busiestCall string
+			var busiest int64
 			timed := func(what string, f func() engine.Response) engine.Response {
-				start := time.Now()
+				start, before := time.Now(), policy.Steps()
 				r := f()
 				if took := time.Since(start); took > slowest {
 					slowest, slowestCall = took, what
+				}
+				if steps := policy.Steps() - before; steps > busiest {
+					busiest, busiestCall = steps, what
 				}
 				return r
 			}
@@ -103,9 +114,13 @@ func TestDegenerateDaysStayFast(t *testing.T) {
 			if r := e.Import(doc); r.Status != 204 {
 				t.Fatalf("import: %s", r.Body)
 			}
-			t.Logf("accepted %d, dispatched by ticks %d, slowest call %s (%s), export %s of %d bytes",
-				accepted, dispatched, slowest, slowestCall, exporting, len(exported.Body))
-			if slowest > 250*time.Millisecond || exporting > 500*time.Millisecond {
+			t.Logf("accepted %d, dispatched by ticks %d, busiest call %d stops (%s), slowest %s (%s), export %s of %d bytes",
+				accepted, dispatched, busiest, busiestCall, slowest, slowestCall, exporting, len(exported.Body))
+			if busiest > mostStops {
+				t.Errorf("%s evaluated %d stops, more than %d", busiestCall, busiest, mostStops)
+			}
+			// Only something badly wrong takes this long on any machine.
+			if slowest > 5*time.Second || exporting > 5*time.Second {
 				t.Errorf("too slow: %s %s, export %s", slowestCall, slowest, exporting)
 			}
 		})

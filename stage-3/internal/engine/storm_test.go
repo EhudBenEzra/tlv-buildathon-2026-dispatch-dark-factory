@@ -85,8 +85,6 @@ func TestTicksAgainstAFullBacklogStayBounded(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long")
 	}
-	// The re-planning limit and the walks every call needs on top of it.
-	bound := int64(planner.Default().TickWork) + 80_000
 	for _, everything := range []bool{false, true} {
 		t.Run(fmt.Sprintf("everything=%t", everything), func(t *testing.T) {
 			e, policy := backlog(t, everything)
@@ -100,8 +98,8 @@ func TestTicksAgainstAFullBacklogStayBounded(t *testing.T) {
 				most = max(most, policy.Steps()-before)
 			}
 			t.Logf("a tick takes %s on average and evaluates at most %d stops", time.Since(start)/ticks, most)
-			if most > bound {
-				t.Errorf("a tick evaluated %d stops, more than %d", most, bound)
+			if most > mostStops {
+				t.Errorf("a tick evaluated %d stops, more than %d", most, mostStops)
 			}
 		})
 	}
