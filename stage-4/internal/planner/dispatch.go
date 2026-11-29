@@ -398,7 +398,7 @@ func (p *Planner) rushOverdue(d *departures) {
 		if _, sent := d.sent[oi]; sent || o.PromisedBy >= p.now {
 			continue
 		}
-		carry := carrying(p.w, o)
+		carry := carrying(p.w, o, p.now)
 		worth := -float64(carry)
 		if v := model.DeliveredValue(o.Price, o.PromisedBy, p.now+carry); v > 0 {
 			worth = float64(v) / float64(carry+1)

@@ -761,7 +761,7 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 	if stats.Sharing == 0 {
 		stats.Sharing = int64(p.p.InitSharing / millionth)
 	}
-	work := carrying(w, o) + stats.Deadhead
+	work := carrying(w, o, max(o.ReadyAt, o.SecondReadyAt)) + stats.Deadhead
 	stats.Add(model.Sample{At: now, Price: o.Price, Work: work})
 	stats.Pressure = int64(p.marketPrice(w, now) / millionth)
 
@@ -788,14 +788,14 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 	return true
 }
 
-// carrying is the time the trips with the order on board will take: from the
-// restaurant, past the second one if there is one, to the customer.
-func carrying(w *model.World, o *model.Order) int64 {
+// carrying is the time the trips with the order on board take at the rate in
+// force at time at: from the restaurant, past the second one if there is one, to
+// the customer.
+func carrying(w *model.World, o *model.Order, at int64) int64 {
 	if !o.HasSecond() {
-		return w.Traffic.Travel(o.Pickup, o.Dropoff, o.ReadyAt)
+		return w.Traffic.Travel(o.Pickup, o.Dropoff, at)
 	}
-	ready := max(o.ReadyAt, o.SecondReadyAt)
-	return w.Traffic.Travel(o.Pickup, o.Second, ready) + w.Traffic.Travel(o.Second, o.Dropoff, ready)
+	return w.Traffic.Travel(o.Pickup, o.Second, at) + w.Traffic.Travel(o.Second, o.Dropoff, at)
 }
 
 // Revise implements model.Policy. Orders that are cancelled leave the plans, and
