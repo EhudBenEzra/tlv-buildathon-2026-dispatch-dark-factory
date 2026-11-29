@@ -15,6 +15,9 @@
   --done-soft: #def5e5;
   --danger: #b42318;
   --danger-soft: #fdeceb;
+  --second: #9a3412;
+  --second-soft: #ffe6d5;
+  --off: #55636f;
   --radius: 14px;
   --shadow: 0 1px 2px rgba(16, 32, 48, .06), 0 8px 24px rgba(16, 32, 48, .06);
 }
@@ -131,7 +134,7 @@ main { max-width: 1500px; margin: 0 auto; padding: 18px clamp(12px, 3vw, 32px) 3
 
 /* ---- summary ---- */
 
-.summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+.summary { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.4fr); gap: 14px; margin-bottom: 16px; }
 
 /* A figure is sized by the width of its card, so that it never has to break. */
 .metric {
@@ -179,6 +182,7 @@ main { max-width: 1500px; margin: 0 auto; padding: 18px clamp(12px, 3vw, 32px) 3
 .chip-idle { background: var(--idle-soft); color: #475569; }
 .chip-to_pickup { background: var(--pickup-soft); color: var(--pickup); }
 .chip-to_dropoff { background: var(--dropoff-soft); color: var(--dropoff); }
+.chip-offline { background: var(--off); color: #fff; }
 
 .filter { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
 .filter select {
@@ -193,7 +197,7 @@ main { max-width: 1500px; margin: 0 auto; padding: 18px clamp(12px, 3vw, 32px) 3
 .courier-grid.row > .badge { grid-area: status; }
 .courier-grid.row > .load { grid-area: load; align-self: end; }
 .courier-grid.row > .shift { grid-area: shift; align-self: start; }
-.courier-grid.row > .route { grid-area: route; }
+.courier-grid.row > .way { grid-area: route; }
 /* Times too long to stand there take the width of the first three columns. */
 .courier-grid.row.long-shift { grid-template-areas: "id status load route" "shift shift shift route"; }
 /* Without a shift there is nothing to stack, and the row is a single one. */
@@ -236,16 +240,26 @@ main { max-width: 1500px; margin: 0 auto; padding: 18px clamp(12px, 3vw, 32px) 3
 .badge-to_pickup, .badge-dispatched { background: var(--pickup-soft); color: var(--pickup); }
 .badge-to_dropoff, .badge-picked_up { background: var(--dropoff-soft); color: var(--dropoff); }
 .badge-delivered { background: var(--done-soft); color: var(--done); }
+.badge-cancelled { background: var(--danger-soft); color: var(--danger); }
+/* Nothing is earned or due on a cancelled order. */
+.order-grid.row.cancelled > .price, .order-grid.row.cancelled > .promised { text-decoration: line-through; opacity: .7; }
 
 .load { display: flex; align-items: center; gap: 7px; font-variant-numeric: tabular-nums; }
 .pips { display: inline-flex; gap: 3px; }
 .pips i { width: 5px; height: 13px; border-radius: 2px; background: #dde5ec; }
 .pips i.full { background: var(--brand); }
 
-.route { min-width: 0; min-height: 1.45em; line-height: 1.85; overflow-wrap: anywhere; }
+.way { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+.route { flex: 1 1 0; min-width: 0; min-height: 1.45em; line-height: 1.85; overflow-wrap: anywhere; }
+.off-mark {
+  flex: none; padding: 0 8px; border-radius: 999px; background: var(--off); color: #fff;
+  font-size: 11.5px; font-weight: 600; line-height: 1.7; white-space: nowrap;
+}
+.row.offline { background: #f6f8f9; box-shadow: inset 3px 0 0 var(--off); }
 .route:empty::before { content: "No stops"; color: #8fa0ad; font-size: 13px; }
 .stop { padding: 1px 7px; border-radius: 6px; font-size: 12px; white-space: nowrap; }
 .stop-pickup { background: var(--pickup-soft); color: var(--pickup); }
+.stop-second_pickup { background: var(--second-soft); color: var(--second); }
 .stop-dropoff { background: var(--dropoff-soft); color: var(--dropoff); }
 .stop:first-child { box-shadow: inset 0 0 0 1.5px currentColor; font-weight: 600; }
 .then { color: #9aabb8; font-size: 12px; }
@@ -286,12 +300,15 @@ main { max-width: 1500px; margin: 0 auto; padding: 18px clamp(12px, 3vw, 32px) 3
 /* ---- narrower screens ---- */
 
 @media (max-width: 1150px) {
+  .summary { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .metric-value { grid-column: span 2; }
   .boards { grid-template-columns: minmax(0, 1fr); }
   .board { max-height: max(420px, 76vh); }
 }
 
 @media (max-width: 720px) {
-  .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .metric-value { grid-column: 1 / -1; }
   .metric { padding: 10px 12px; }
   .access { width: 100%; }
   .access label { width: 100%; }

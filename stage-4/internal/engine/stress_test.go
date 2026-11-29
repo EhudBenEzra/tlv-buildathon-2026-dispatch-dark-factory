@@ -19,8 +19,9 @@ var mostStops = int64(planner.Default().TickWork) + 80_000
 
 // TestDegenerateDaysStayCheap drives shapes that no courier app produces but a
 // client may: a full day's orders at one instant, no distances at all, couriers
-// that never report, and a clock that jumps far past every promise. No single
-// call may make the policy work much, and the rules still hold. How long a call
+// that never report, and a clock that jumps far past every promise, and then
+// every courier with a route reporting, taking the report back and going offline
+// while customers cancel. No single call may make the policy work much, and the rules still hold. How long a call
 // takes depends on the machine and what else it is doing; the number of stops the
 // policy evaluates in it does not.
 func TestDegenerateDaysStayCheap(t *testing.T) {
@@ -32,11 +33,14 @@ func TestDegenerateDaysStayCheap(t *testing.T) {
 		spread int
 		prep   int64
 		step   int64 // time between orders
+		two    int   // one order in this many is from two restaurants, 0 for none
 	}{
-		{"one point, one instant", 1, 50000, 0},
-		{"one point, no preparation", 1, 0, 1},
-		{"wide, long preparation", 400, 20000, 0},
-		{"compact, steady", 30, 600, 5},
+		{"one point, one instant", 1, 50000, 0, 0},
+		{"one point, no preparation", 1, 0, 1, 0},
+		{"wide, long preparation", 400, 20000, 0, 0},
+		{"compact, steady", 30, 600, 5, 0},
+		{"one point, all from two", 1, 50000, 0, 1},
+		{"compact, many from two", 30, 600, 5, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policy := planner.New(planner.Default())
@@ -74,9 +78,15 @@ func TestDegenerateDaysStayCheap(t *testing.T) {
 			accepted := 0
 			for i := range 5000 {
 				now = int64(i) * tc.step
+				order := engine.PlaceOrderBody{RestaurantID: strconv.Itoa(i % 300), Dropoff: at(i * 7),
+					Price: int64(1000 + i%9000), At: now}
+				if tc.two > 0 && i%tc.two == 0 {
+					second := strconv.Itoa((i + 1) % 300)
+					order.SecondRestaurantID = &second
+				}
 				r := timed("order", func() engine.Response {
 					return e.PlaceOrder(engine.Call{Token: "tu", Path: "/orders", Keys: []string{"o" + strconv.Itoa(i)}},
-						engine.PlaceOrderBody{RestaurantID: strconv.Itoa(i % 300), Dropoff: at(i * 7), Price: int64(1000 + i%9000), At: now}, nil)
+						order, nil)
 				})
 				if r.Status == 201 {
 					accepted++
@@ -102,6 +112,7 @@ func TestDegenerateDaysStayCheap(t *testing.T) {
 				}
 				dispatched += len(out.Dispatches)
 			}
+			disrupt(t, e, now+1_000_000, timed)
 			start := time.Now()
 			exported := e.Export()
 			exporting := time.Since(start)
@@ -125,4 +136,63 @@ func TestDegenerateDaysStayCheap(t *testing.T) {
 			}
 		})
 	}
+}
+
+// disrupt has every courier with a route make its first stop, take that back,
+// make it again and, every other one, go offline, with customers cancelling in
+// between, all timed.
+func disrupt(t *testing.T, e *engine.Engine, now int64, timed func(string, func() engine.Response) engine.Response) {
+	t.Helper()
+	keys := 0
+	call := func(token, path string) engine.Call {
+		keys++
+		return engine.Call{Token: token, Path: path, Keys: []string{"d" + strconv.Itoa(keys)}}
+	}
+	reported, cancelled, offline := 0, 0, 0
+	for i := range 200 {
+		id, token := fmt.Sprintf("c%03d", i), fmt.Sprintf("t%03d", i)
+		var courier engine.CourierView
+		if err := json.Unmarshal(e.GetCourier("ops", id).Body, &courier); err != nil {
+			t.Fatal(err)
+		}
+		report := func(event, order string) {
+			r := timed(event, func() engine.Response {
+				return e.Report(call(token, "/couriers/"+id+"/reports"), id,
+					engine.ReportBody{Event: event, OrderID: order, At: now}, nil)
+			})
+			if r.Status != 200 {
+				t.Fatalf("%s by %s: %s", event, id, r.Body)
+			}
+		}
+		if len(courier.Route) > 0 {
+			stop := courier.Route[0]
+			event := map[string]string{engine.ActionPickup: engine.EventPickedUp,
+				engine.ActionSecondPickup: engine.EventSecondPickedUp,
+				engine.ActionDropoff:      engine.EventDelivered}[stop.Action]
+			now += 100_000
+			report(event, stop.OrderID)
+			report(engine.EventUndo, stop.OrderID)
+			report(event, stop.OrderID)
+			reported++
+		}
+		if i%2 == 0 {
+			report(engine.EventOffline, "")
+			offline++
+		}
+		for k := range 3 {
+			order := fmt.Sprintf("o%09d", (i*3+k)*7%4000+1)
+			r := timed("cancel", func() engine.Response {
+				return e.Cancel(call("tu", "/orders/"+order+"/cancel"), order, engine.CancelBody{At: now}, nil)
+			})
+			switch r.Status {
+			case 200:
+				cancelled++
+			case 404, 409:
+			default:
+				t.Fatalf("cancel %s: %s", order, r.Body)
+			}
+		}
+	}
+	t.Logf("%d stops reported, taken back and reported again, %d couriers offline, %d orders cancelled",
+		reported, offline, cancelled)
 }

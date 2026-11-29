@@ -268,7 +268,11 @@ func (st *state) giveBack(ci int, orders []int, ch *changes) {
 	c.Route = slices.DeleteFunc(c.Route, func(s model.Stop) bool { return back(s.Order) })
 	for _, oi := range orders {
 		o := &w.Orders[oi]
-		o.Past = append(o.Past, model.Spell{Courier: ci, From: o.DispatchedAt, To: st.at})
+		// A dispatch given back in the second it was made was never so at the end
+		// of any second, so there is nothing of it to read.
+		if o.DispatchedAt < st.at {
+			o.Past = append(o.Past, model.Spell{Courier: ci, From: o.DispatchedAt, To: st.at})
+		}
 		o.Status, o.Courier, o.DispatchedAt = model.Placed, model.NoIndex, model.NoTime
 		if pos, ok := slices.BinarySearch(w.Pending, oi); !ok {
 			w.Pending = slices.Insert(w.Pending, pos, oi)

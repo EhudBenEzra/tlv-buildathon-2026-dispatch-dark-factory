@@ -18,7 +18,8 @@ import urllib.request
 from playwright.sync_api import expect, sync_playwright
 
 OPS = "ops-sécret-א"
-STATUSES = ["", "placed", "dispatched", "picked_up", "delivered"]
+STATUSES = ["", "placed", "dispatched", "picked_up", "delivered", "cancelled"]
+FIELDS = ("at", "accepted", "delivered", "cancelled", "value")
 HOSTILE = ['c<img src=x onerror="window.pwned=1">', 'c "quoted" \\ back', "c/slash?#%", "שליח א",
            "<script>window.pwned=1</script>"]
 
@@ -55,8 +56,10 @@ SHIFTS = [None, {"start": 0, "end": 28800}, {"start": 3600, "end": 86400}, None,
           {"start": 9007199254740990, "end": 9007199254740991}]
 
 
-def seed(service, couriers, restaurants, orders, ids=(), horizon=3000, shifts=SHIFTS):
-    """A world with couriers of every capacity and shift and a day part of the way along."""
+def seed(service, couriers, restaurants, orders, ids=(), horizon=3000, shifts=SHIFTS, disrupted=True):
+    """A world with couriers of every capacity and shift and a day part of the way
+    along. A disrupted day also has orders from two restaurants, cancellations,
+    couriers that have gone offline and reports that were taken back."""
     names = list(ids) + [f"c{i:03d}" for i in range(couriers - len(ids))]
     world = {
         "restaurants": [{"restaurant_id": f"r{i}", "location": {"x": 20 + (i * 7) % 40, "y": 20 + (i * 11) % 40},
@@ -71,16 +74,33 @@ def seed(service, couriers, restaurants, orders, ids=(), horizon=3000, shifts=SH
     service.ok("POST", "/_test/reset", body=world)
     placed = []
     clock = 0
+    stopped = 0
     for i in range(orders):
         clock += max(1, horizon // max(orders, 1))
-        status, data = service.call("POST", "/orders", "customer-token", {
-            "restaurant_id": f"r{i % restaurants}", "dropoff": {"x": 20 + (i * 17) % 40, "y": 20 + (i * 3) % 40},
-            "price": 2000 + (i * 937) % 9000, "at": clock}, key=True)
+        order = {"restaurant_id": f"r{i % restaurants}",
+                 "dropoff": {"x": 20 + (i * 17) % 40, "y": 20 + (i * 3) % 40},
+                 "price": 2000 + (i * 937) % 9000, "at": clock}
+        if disrupted and restaurants > 1 and i % 3 == 1:
+            order["second_restaurant_id"] = f"r{(i + 1) % restaurants}"
+        status, data = service.call("POST", "/orders", "customer-token", order, key=True)
         if status == 201:
             placed.append(data["order"]["order_id"])
+            if disrupted and i % 4 == 3:
+                # Refused as too late if the order has been dispatched at once.
+                service.call("POST", f"/orders/{placed[-1]}/cancel", "customer-token", {"at": clock}, key=True)
         if i % 4 == 0:
             service.ok("POST", "/ticks", OPS, {"at": clock}, key=True)
             advance(service, names, clock)
+        if disrupted and i % 17 == 16 and stopped < len(names) // 5:
+            index = (stopped * 5 + 2) % len(names)
+            service.call("POST", f"/couriers/{urllib.parse.quote(names[index], safe='')}/reports", f"tok{index}",
+                         {"event": "offline", "at": clock}, key=True)
+            stopped += 1
+    if disrupted:
+        # Some orders that wait are cancelled at the end.
+        waiting = service.ok("GET", "/orders?status=placed&limit=200", OPS)["orders"]
+        for order in waiting[:: 3]:
+            service.ok("POST", f"/orders/{order['order_id']}/cancel", "customer-token", {"at": clock}, key=True)
     return names, placed, clock
 
 
@@ -92,11 +112,15 @@ def advance(service, names, clock):
             continue
         stop = courier["route"][0]
         order = service.ok("GET", "/orders/" + stop["order_id"], OPS)
-        if stop["action"] == "pickup" and clock < order["ready_at"]:
+        ready = {"pickup": order["ready_at"], "second_pickup": order["second_ready_at"]}.get(stop["action"], 0)
+        if clock < ready:
             continue
-        event = "picked_up" if stop["action"] == "pickup" else "delivered"
-        service.ok("POST", f"/couriers/{urllib.parse.quote(name, safe='')}/reports", f"tok{index}",
-                   {"event": event, "order_id": stop["order_id"], "at": clock}, key=True)
+        event = {"pickup": "picked_up", "second_pickup": "second_picked_up", "dropoff": "delivered"}[stop["action"]]
+        report = {"event": event, "order_id": stop["order_id"], "at": clock}
+        path = f"/couriers/{urllib.parse.quote(name, safe='')}/reports"
+        service.ok("POST", path, f"tok{index}", report, key=True)
+        if (index + clock // 60) % 11 == 0:
+            service.ok("POST", path, f"tok{index}", {**report, "event": "undo"}, key=True)
 
 
 def tid(page, name):
@@ -111,7 +135,7 @@ def rows(page, container):
 def check_day(page, service, status=""):
     """Everything on the page equals what the API says."""
     summary = service.ok("GET", "/summary", OPS)
-    for field in ("at", "accepted", "delivered", "value"):
+    for field in FIELDS:
         expect(tid(page, f"summary-{field}")).to_have_text(str(summary[field]))
         expect(tid(page, f"summary-{field}")).to_be_visible()
     couriers = service.ok("GET", "/couriers", OPS)["couriers"]
@@ -120,9 +144,12 @@ def check_day(page, service, status=""):
     shown = tid(page, "couriers").evaluate("""c => [...c.children].map(row => {
         const part = (s) => [...row.querySelectorAll('[data-testid]')]
             .find(e => e.dataset.testid === row.dataset.testid + '-' + s).textContent;
-        return [part('status'), part('load'), part('route'), part('shift')];
+        const mark = row.querySelector('.off-mark');
+        return [part('status'), part('load'), part('route'), part('shift'),
+                !!mark && mark.offsetParent !== null && mark.textContent === 'offline'];
     })""")
-    for courier, (state, load, route, shift) in zip(couriers, shown):
+    for courier, (state, load, route, shift, marked) in zip(couriers, shown):
+        assert marked == courier["offline"], (courier, marked)
         want = " > ".join(f"{s['action']} {s['order_id']}" for s in courier["route"])
         hours = f"{courier['shift']['start']}-{courier['shift']['end']}" if courier["shift"] else ""
         assert [state, load, route, shift] == [
@@ -142,7 +169,7 @@ def check_orders(page, service, status):
 
 
 def nothing_shown(page):
-    for field in ("at", "accepted", "delivered", "value"):
+    for field in FIELDS:
         expect(tid(page, f"summary-{field}")).to_be_hidden()
         expect(tid(page, f"summary-{field}")).to_have_text("")
     expect(tid(page, "couriers").locator(":scope > *")).to_have_count(0)
@@ -169,10 +196,10 @@ WIDTHS = [(320, 640), (356, 760), (390, 844), (720, 900), (768, 1024), (1020, 80
 
 # Day values and times from the ordinary to the longest that can occur.
 FIGURES = [
-    {"at": 86400, "accepted": 5000, "delivered": 4999, "value": -14543817},
-    {"at": 86400, "accepted": 5000, "delivered": 5000, "value": -250000000},
-    {"at": 9999999999, "accepted": 5000, "delivered": 0, "value": 500000000},
-    {"at": 9007199254740991, "accepted": 5000, "delivered": 0, "value": -250000000},
+    {"at": 86400, "accepted": 5000, "delivered": 4999, "cancelled": 1, "value": -14543817},
+    {"at": 86400, "accepted": 5000, "delivered": 5000, "cancelled": 0, "value": -250000000},
+    {"at": 9999999999, "accepted": 5000, "delivered": 0, "cancelled": 5000, "value": 500000000},
+    {"at": 9007199254740991, "accepted": 5000, "delivered": 0, "cancelled": 4999, "value": -250000000},
 ]
 
 MEASURE = """() => {
@@ -194,17 +221,38 @@ MEASURE = """() => {
   const note = (what, n) => bad.push(`${what}: ${JSON.stringify(n.textContent.slice(0, 40))}`);
   for (const n of all('.figure')) { if (lines(n) > 1) note('figure broken', n); if (clipped(n)) note('figure clipped', n); }
   for (const n of all('.order-grid.row .id')) { if (lines(n) > 1) note('order id broken', n); if (clipped(n)) note('order id clipped', n); }
-  for (const n of all('.order-grid.row > .badge, .courier-grid.row > .badge, .price, .promised, .load-text, .stop')) {
+  for (const n of all('.order-grid.row > .badge, .courier-grid.row > .badge, .price, .promised, .load-text, .stop, .off-mark, .chip')) {
     if (lines(n) > 1) note('cell broken', n);
   }
   for (const n of shownOnly(all('.shift'))) { if (lines(n) > 1) note('shift broken', n); if (clipped(n)) note('shift clipped', n); }
   for (const n of shownOnly(all('.columns > span'))) { if (clipped(n) || lines(n) > 1) note('header overflows', n); }
-  for (const n of all('.row, .board-head, .metric')) { if (clipped(n)) note('content overflows', n); }
+  for (const n of all('.row, .board-head, .metric, .way, .summary')) { if (clipped(n)) note('content overflows', n); }
+  for (const way of all('.way')) {
+    const parts = [...way.children].map(c => c.getBoundingClientRect()).filter(r => r.width && r.height);
+    if (parts.length === 2 && parts[0].right > parts[1].left + 1) note('offline mark overlaps the route', way);
+  }
+  // The cards of the summary fill their lines evenly.
+  const cards = all('.metric').filter(n => n.offsetParent !== null).map(n => n.getBoundingClientRect());
+  if (cards.length) {
+    const right = Math.max(...cards.map(r => r.right)), lines = new Map();
+    for (const r of cards) lines.set(Math.round(r.top), Math.max(lines.get(Math.round(r.top)) || 0, r.right));
+    if (cards.length !== 5 || [...lines.values()].some(v => right - v > 1)) {
+      bad.push('summary cards: ' + JSON.stringify([cards.length, [...lines.values()]]));
+    }
+  }
   for (const row of all('.row')) {
     const cells = [...row.children].map(c => c.getBoundingClientRect()).filter(r => r.width && r.height);
     for (let i = 0; i < cells.length; i++) for (let j = i + 1; j < cells.length; j++) {
       const a = cells[i], b = cells[j];
       if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) note('cells overlap', row);
+    }
+  }
+  if (innerWidth > 720) {
+    // The unit beside a label is smaller type, so height tells lines better than tops.
+    for (const n of all(".metric h2")) {
+      if (n.offsetParent !== null && n.offsetHeight > 1.5 * parseFloat(getComputedStyle(n).lineHeight)) {
+        note("summary label broken", n);
+      }
     }
   }
   const sideways = document.documentElement.scrollWidth - document.documentElement.clientWidth;
@@ -281,6 +329,62 @@ def check_layout(browser, service, base, shots, ok):
     context.close()
 
 
+def states(page, service, shots, label, ok):
+    """A second pickup in a route, a courier that has gone offline while it
+    finishes its route, one that stopped with nothing to do, and a cancelled
+    order."""
+    service.ok("POST", "/_test/reset", body={
+        "restaurants": [{"restaurant_id": "r1", "location": {"x": 10, "y": 10}, "prep_seconds": 600},
+                        {"restaurant_id": "r2", "location": {"x": 14, "y": 10}, "prep_seconds": 900}],
+        "couriers": [{"courier_id": "c1", "location": {"x": 10, "y": 10}, "token": "t1", "capacity": 3},
+                     {"courier_id": "c2", "location": {"x": 90, "y": 90}, "token": "t2",
+                      "shift": {"start": 0, "end": 28800}},
+                     {"courier_id": "c3", "location": {"x": 12, "y": 12}, "token": "t3"}],
+        "customers": [{"customer_id": "u1", "token": "customer-token"}], "ops_token": OPS})
+    service.ok("POST", "/couriers/c3/reports", "t3", {"event": "offline", "at": 0}, key=True)
+
+    def place(at, **more):
+        order = {"restaurant_id": "r1", "dropoff": {"x": 20, "y": 14}, "price": 9000, "at": at, **more}
+        return service.ok("POST", "/orders", "customer-token", order, key=True)["order"]["order_id"]
+
+    first = place(0, second_restaurant_id="r2")
+    second = place(10)
+    late = place(20, scheduled_for=40000)
+    service.ok("POST", f"/orders/{late}/cancel", "customer-token", {"at": 30}, key=True)
+    record = service.ok("GET", "/couriers/c1", OPS)
+    assert first in record["order_ids"], record
+    holder = service.ok("GET", "/couriers/c1", OPS)
+    if holder["route"][0]["action"] == "pickup":
+        service.ok("POST", "/couriers/c1/reports", "t1",
+                   {"event": "picked_up", "order_id": holder["route"][0]["order_id"], "at": 900}, key=True)
+    service.ok("POST", "/couriers/c1/reports", "t1", {"event": "offline", "at": 900}, key=True)
+    tid(page, "orders-status").select_option("")
+    open_with(page, OPS)
+    expect(tid(page, "summary-cancelled")).to_have_text("1")
+    settled(page)
+    check_day(page, service)
+    expect(tid(page, "courier-c1-route")).to_contain_text(f"second_pickup {first}")
+    expect(tid(page, "courier-c1").locator(".off-mark")).to_be_visible()
+    expect(tid(page, "courier-c3").locator(".off-mark")).to_be_visible()
+    expect(tid(page, "courier-c2").locator(".off-mark")).to_have_count(0)
+    expect(tid(page, f"order-{late}-status")).to_have_text("cancelled")
+    expect(page.locator(".chip-offline")).to_have_text("2 offline")
+    no_sideways_scroll(page)
+    page.screenshot(path=shots / f"{label}-11-stage4-states.png", full_page=True)
+    tid(page, "orders-status").select_option("cancelled")
+    settled(page)
+    check_orders(page, service, "cancelled")
+    assert rows(page, "orders") == [f"order-{late}"]
+    page.screenshot(path=shots / f"{label}-12-cancelled.png", full_page=True)
+    service.ok("POST", "/_test/reset", body={"restaurants": [], "couriers": [], "customers": [], "ops_token": OPS})
+    tid(page, "console-refresh").click()
+    expect(tid(page, "orders").locator(":scope > *")).to_have_count(0)
+    expect(page.locator("#orders-empty")).to_have_text("No orders have been cancelled.")
+    tid(page, "orders-status").select_option("")
+    settled(page)
+    ok(f"{label}: second pickups, offline couriers and cancelled orders are shown")
+
+
 # Where the parts of every courier row stand, and how many lines its route takes.
 ALIGNMENT = """() => [...document.querySelectorAll('.courier-grid.row')].map(row => {
   const box = (s) => row.querySelector(s).getBoundingClientRect();
@@ -311,6 +415,8 @@ def check_alignment(browser, service, base, shots, ok):
     for day, shifts in days.items():
         seed(service, 36, 6, 150, ids=["a rather long courier name that takes several lines"], horizon=600,
              shifts=shifts)
+        marked = [c for c in service.ok("GET", "/couriers", OPS)["couriers"] if c["offline"]]
+        assert marked, "no courier went offline"
         open_with(page, OPS)
         expect(tid(page, "couriers").locator(":scope > *")).to_have_count(36)
         settled(page)
@@ -374,7 +480,7 @@ def main():
             nothing_shown(page)
             expect(tid(page, "console-error")).to_be_hidden()
             expect(page.locator("#welcome")).to_be_visible()
-            expect(tid(page, "orders-status").locator("option")).to_have_count(5)
+            expect(tid(page, "orders-status").locator("option")).to_have_count(6)
             assert tid(page, "orders-status").evaluate("s => [...s.options].map(o => o.value)") == STATUSES
             expect(tid(page, "orders-status")).to_be_visible()
             tid(page, "console-refresh").click()
@@ -543,6 +649,9 @@ def main():
             expect(tid(page, "summary-at")).to_be_visible()
             page.unroute("**/summary")
             ok(f"{label}: late replies of filter changes, refreshes and old tokens are ignored")
+
+            # What stage 4 adds, seen in one small day.
+            states(page, service, shots, label, ok)
 
             # Idle couriers and empty lists.
             seed(service, 3, 2, 0)

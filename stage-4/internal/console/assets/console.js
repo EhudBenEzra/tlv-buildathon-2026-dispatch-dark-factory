@@ -31,7 +31,10 @@
   const STATUS_LABELS = {
     idle: 'Idle', to_pickup: 'To pickup', to_dropoff: 'To drop-off',
     placed: 'placed', dispatched: 'dispatched', picked_up: 'picked up', delivered: 'delivered',
+    cancelled: 'cancelled',
   };
+
+  const SUMMARY_FIELDS = ['at', 'accepted', 'delivered', 'cancelled', 'value'];
 
   const ordersHint = ui.ordersEmpty.textContent;
 
@@ -138,7 +141,7 @@
 
   function clearDay() {
     setShown(false);
-    for (const field of ['at', 'accepted', 'delivered', 'value']) byTestId(`summary-${field}`).textContent = '';
+    for (const field of SUMMARY_FIELDS) byTestId(`summary-${field}`).textContent = '';
     for (const note of ui.day.querySelectorAll('.note')) note.textContent = '';
     ui.fleet.replaceChildren();
     ui.couriers.replaceChildren();
@@ -180,16 +183,17 @@
   };
 
   function renderSummary(summary) {
-    for (const field of ['at', 'accepted', 'delivered', 'value']) {
+    for (const field of SUMMARY_FIELDS) {
       const figure = byTestId(`summary-${field}`);
       figure.textContent = String(summary[field]);
       figure.classList.toggle('long', figure.textContent.length > 10);
     }
     byId('note-at').textContent = elapsed(summary.at);
-    const open = summary.accepted - summary.delivered;
-    byId('note-accepted').textContent = open === 1 ? '1 not yet delivered' : `${open} not yet delivered`;
-    const share = summary.accepted ? Math.floor((100 * summary.delivered) / summary.accepted) : 0;
-    byId('note-delivered').textContent = summary.accepted ? `${share}% of accepted orders` : 'no orders yet';
+    const open = summary.accepted - summary.delivered - summary.cancelled;
+    byId('note-accepted').textContent = open === 1 ? '1 still to deliver' : `${open} still to deliver`;
+    const share = (n) => `${Math.floor((100 * n) / summary.accepted)}% of accepted orders`;
+    byId('note-delivered').textContent = summary.accepted ? share(summary.delivered) : 'no orders yet';
+    byId('note-cancelled').textContent = summary.cancelled ? share(summary.cancelled) : 'none so far';
     byId('note-value').textContent = shekels(summary.value);
     byTestId('summary-value').classList.toggle('negative', summary.value < 0);
   }
@@ -199,6 +203,7 @@
   function courierRow(courier) {
     const id = courier.courier_id;
     const row = tagged(element('div', 'row courier-grid'), `courier-${id}`);
+    row.classList.toggle('offline', courier.offline);
     row.append(element('span', 'id', id));
     row.append(badge(courier.status, `courier-${id}-status`));
 
@@ -224,24 +229,38 @@
       if (i > 0) route.append(element('span', 'then', ' > '));
       route.append(element('span', `stop stop-${stop.action}`, `${stop.action} ${stop.order_id}`));
     });
-    row.append(route);
+    // A courier that has stopped taking work is marked where its work is shown.
+    const way = element('span', 'way');
+    if (courier.offline) {
+      const mark = element('span', 'off-mark', 'offline');
+      mark.title = 'Takes no more orders today';
+      way.append(mark);
+    }
+    way.append(route);
+    row.append(way);
     return row;
   }
 
   function renderCouriers(couriers) {
     const counts = { idle: 0, to_pickup: 0, to_dropoff: 0 };
+    let offline = 0;
     const rows = document.createDocumentFragment();
     for (const courier of couriers) {
       counts[courier.status] += 1;
+      if (courier.offline) offline += 1;
       rows.append(courierRow(courier));
     }
     ui.couriers.replaceChildren(rows);
     ui.couriersEmpty.hidden = couriers.length > 0;
-    ui.fleet.replaceChildren(...Object.entries(counts).map(([status, n]) => {
-      const item = element('li', `chip chip-${status}`);
-      item.append(element('b', '', String(n)), ` ${STATUS_LABELS[status].toLowerCase()}`);
+    const chip = (kind, n, label) => {
+      const item = element('li', `chip chip-${kind}`);
+      item.append(element('b', '', String(n)), ` ${label}`);
       return item;
-    }));
+    };
+    const chips = Object.entries(counts).map(([status, n]) => chip(status, n, STATUS_LABELS[status].toLowerCase()));
+    // Offline couriers are also counted above, by what they are still doing.
+    if (offline > 0) chips.push(chip('offline', offline, 'offline'));
+    ui.fleet.replaceChildren(...chips);
   }
 
   function orderRow(order) {
@@ -250,6 +269,7 @@
     row.append(element('span', 'id', id));
     row.append(badge(order.status, `order-${id}-status`));
     row.append(tagged(element('span', 'courier-ref', order.courier_id || ''), `order-${id}-courier`));
+    row.classList.toggle('cancelled', order.status === 'cancelled');
     row.append(element('span', 'price', shekels(order.price)));
     row.append(element('span', 'promised', clock(order.promised_by)));
     return row;
@@ -259,9 +279,13 @@
     const rows = document.createDocumentFragment();
     for (const order of list.orders) rows.append(orderRow(order));
     ui.orders.replaceChildren(rows);
-    ui.ordersEmpty.textContent = status
-      ? `No orders are ${STATUS_LABELS[status]} right now.`
-      : 'No orders have been placed yet.';
+    if (status === 'cancelled') {
+      ui.ordersEmpty.textContent = 'No orders have been cancelled.';
+    } else {
+      ui.ordersEmpty.textContent = status
+        ? `No orders are ${STATUS_LABELS[status]} right now.`
+        : 'No orders have been placed yet.';
+    }
     ui.ordersEmpty.hidden = list.orders.length > 0;
     ui.ordersMore.hidden = !list.has_more;
   }
