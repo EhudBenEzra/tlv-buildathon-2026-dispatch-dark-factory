@@ -45,7 +45,7 @@ func backlog(tb testing.TB, everything bool) (*engine.Engine, *planner.Planner) 
 		tb.Fatalf("reset: %s", resp.Body)
 	}
 	clamp := func(v int) int { return min(max(v, 0), model.MapMax) }
-	for i := range 5000 {
+	for i := range degenerateOrders {
 		rest := r.IntN(300)
 		from := body.Restaurants[rest].Location
 		order := engine.PlaceOrderBody{

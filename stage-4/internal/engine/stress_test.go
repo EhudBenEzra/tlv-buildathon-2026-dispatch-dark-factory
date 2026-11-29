@@ -76,7 +76,7 @@ func TestDegenerateDaysStayCheap(t *testing.T) {
 			}
 			now := int64(0)
 			accepted := 0
-			for i := range 5000 {
+			for i := range degenerateOrders {
 				now = int64(i) * tc.step
 				order := engine.PlaceOrderBody{RestaurantID: strconv.Itoa(i % 300), Dropoff: at(i * 7),
 					Price: int64(1000 + i%9000), At: now}
