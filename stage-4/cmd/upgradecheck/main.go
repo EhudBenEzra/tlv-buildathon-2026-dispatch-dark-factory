@@ -1,32 +1,29 @@
 // Command upgradecheck proves the upgrades from running services of the earlier
-// stages. It plays the first part of a day against the earlier service, noting
-// every response, what the day looked like along the way and when the courier
-// apps expect each order under way to arrive. It then moves the state into stage
-// 3 and checks that responses repeat byte for byte, that the past reads as it
-// was, that the estimates are those of the apps, that reports older than a
-// courier's last one are still refused, that the day continues correctly, with
-// some reports now arriving late, and that all of it survives a restart and a
-// further export and import.
+// stages. Courier, customer and operations apps (package sim) play a day against
+// an earlier service and, in the middle of it, with couriers on their way and,
+// from stage 3, late reports behind them, the state moves into a later service,
+// along any chain of stages that ends in stage 4. At every move the tool checks
+// that every response sent so far is repeated byte for byte, that the day and its
+// past read as they did, that the estimates are those of the apps and that
+// reports older than a courier's last one are still refused. After the last move
+// the courier apps take back reports the earlier service accepted, and the day is
+// carried to its end with cancellations, couriers going offline, reports taken
+// back and orders from two restaurants, every response checked against the rules.
+// All of it must survive a restart and a further export and import.
 //
-//	upgradecheck -path 1-2-3 -stage1 http://localhost:8001 -stage2 http://localhost:8002 \
-//	  -new http://localhost:8003 -second http://localhost:8004 \
-//	  -restart 'docker kill s3 && docker start s3'
+//	upgradecheck -path 1-2-3-4 -stage1 http://localhost:8001 -stage2 http://localhost:8002 \
+//	  -stage3 http://localhost:8003 -new http://localhost:8004 -second http://localhost:8005 \
+//	  -restart 'docker kill s4 && docker start s4'
 //
-// The path names the services the day goes through: 1-3, 2-3, or 1-2-3 for a day
-// begun in stage 1, imported into stage 2, continued there and then imported
-// into stage 3. All services are reset or imported into, so never point it at
-// data worth keeping.
+// All services are reset or imported into, so never point it at data worth
+// keeping.
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"io"
 	"log"
-	"math/rand/v2"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,30 +34,20 @@ import (
 	"time"
 
 	"dispatch/internal/engine"
-	"dispatch/internal/model"
 	"dispatch/internal/sim"
 )
 
-// exchange is a request with an idempotency key and the response it got.
-type exchange struct {
-	Path   string `json:"path"`
-	Token  string `json:"token"`
-	Key    []byte `json:"key"`
-	Body   string `json:"body"`
-	Status int    `json:"status"`
-	Reply  string `json:"reply"`
-}
-
-// moment is what the day looked like when the last request of a second was done.
+// moment is what the day looked like at a tick.
 type moment struct {
 	At      int64            `json:"at"`
 	Summary map[string]any   `json:"summary"`
 	Orders  []map[string]any `json:"orders"`
+	logged  int              // requests sent by then
 }
 
 // history is everything a later service must agree with.
 type history struct {
-	Exchanges []exchange       `json:"exchanges"`
+	Exchanges []sim.Exchange   `json:"exchanges"`
 	Moments   []moment         `json:"moments"`
 	Orders    []map[string]any `json:"orders"`
 	Ledger    []map[string]any `json:"ledger"`
@@ -70,105 +57,31 @@ type history struct {
 	ETA map[string]int64 `json:"eta"`
 }
 
-// courier is what a courier app knows.
-type courier struct {
-	token    string
-	capacity int
-	location model.Location    // of its last report
-	held     []string          // orders held
-	route    []engine.StopView // non-empty exactly while under way
-	leftAt   int64             // when it left location for the first stop
-	reported int64             // the at of its last report
+type check struct {
+	day     sim.Day
+	log     []sim.Exchange
+	moments []moment
+	current *sim.Remote
+	every   int64
 }
 
-type order struct {
-	pickup, dropoff model.Location
-	ready, pay      int64
-	onBoard         bool
-}
-
-type event struct {
-	at      int64 // when it is sent
-	kind    int   // 0 report, 1 order
-	courier string
-	made    int64 // when the stop of a report was made
-	request int
-}
-
-type driver struct {
-	day      sim.Day
-	client   *http.Client
-	base     string
-	couriers map[string]*courier
-	orders   map[string]*order
-	fees     map[string]int64
-	events   []event
-	log      []exchange
-	moments  []moment
-	every    int64 // ticks between moments, 0 for none
-	keys     int
-	now      int64   // the time of the event being played
-	highest  int64   // the highest accepted at
-	late     float64 // share of reports that arrive late
-	lateSent int
-	random   *rand.Rand
-}
-
-func (d *driver) send(method, path, token string, key []byte, body string) (int, string) {
-	req, err := http.NewRequest(method, d.base+path, strings.NewReader(body))
-	if err != nil {
-		log.Fatal(err)
+func get(s *sim.Remote, path string, into any) {
+	resp := s.Send("GET", path, "ops", nil, "")
+	if resp.Status != 200 {
+		log.Fatalf("GET %s: %d %s", path, resp.Status, resp.Body)
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if key != nil {
-		req.Header.Set("Idempotency-Key", string(key))
-	}
-	resp, err := d.client.Do(req)
-	if err != nil {
-		log.Fatalf("%s %s: %v", method, path, err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		log.Fatal(err)
-	}
-	return resp.StatusCode, string(data)
-}
-
-func (d *driver) get(path string, into any) {
-	status, body := d.send("GET", path, "ops", nil, "")
-	if status != 200 {
-		log.Fatalf("GET %s: %d %s", path, status, body)
-	}
-	if err := json.Unmarshal([]byte(body), into); err != nil {
+	if err := json.Unmarshal(resp.Body, into); err != nil {
 		log.Fatalf("GET %s: %v", path, err)
 	}
 }
 
-// post sends a state-changing request under a fresh key and notes the exchange.
-func (d *driver) post(path, token, body string) (int, string) {
-	d.keys++
-	key := []byte("k" + strconv.Itoa(d.keys))
-	if d.keys%17 == 0 {
-		key = append(key, 0xff, 0xe9) // a key that is not UTF-8
-	}
-	status, reply := d.send("POST", path, token, key, body)
-	d.log = append(d.log, exchange{path, token, key, body, status, reply})
-	return status, reply
-}
-
-func (d *driver) pages(path, field string) []map[string]any {
+// pages reads a whole list.
+func pages(s *sim.Remote, path, field string) []map[string]any {
 	all := []map[string]any{}
 	after := ""
 	for {
 		var page map[string]json.RawMessage
-		separator := "?"
-		if strings.HasSuffix(path, "&") {
-			separator = ""
-		}
-		d.get(path+separator+"limit=200"+after, &page)
+		get(s, path+"?limit=200"+after, &page)
 		var items []map[string]any
 		var more bool
 		if err := json.Unmarshal(page[field], &items); err != nil {
@@ -185,234 +98,79 @@ func (d *driver) pages(path, field string) []map[string]any {
 	}
 }
 
-func (d *driver) couriersNow() []map[string]any {
+func (c *check) couriersOf(s *sim.Remote) []map[string]any {
 	var all []map[string]any
-	for _, seed := range d.day.Reset.Couriers {
-		var c map[string]any
-		d.get("/couriers/"+seed.ID, &c)
-		all = append(all, c)
+	for _, seed := range c.day.Reset.Couriers {
+		var v map[string]any
+		get(s, "/couriers/"+seed.ID, &v)
+		all = append(all, v)
 	}
 	return all
 }
 
-func stopPlace(o *order, s engine.StopView) model.Location {
-	if s.Action == engine.ActionPickup {
-		return o.pickup
+// ticked notes the day as it reads at some ticks before the last move.
+func (c *check) ticked(stage int, at int64) error {
+	if stage == 4 || at/60%c.every != 0 {
+		return nil
 	}
-	return o.dropoff
+	m := moment{At: at, Orders: pages(c.current, "/orders", "orders"), logged: len(c.log)}
+	get(c.current, "/summary", &m.Summary)
+	// A read of the past has no estimate.
+	for _, o := range m.Orders {
+		if _, ok := o["eta"]; ok {
+			o["eta"] = nil
+		}
+	}
+	c.moments = append(c.moments, m)
+	return nil
 }
 
-// travel on a day without a traffic table, which every upgraded day is.
-func travel(a, b model.Location) int64 { return model.SecondsBlock * model.Blocks(a, b) }
-
-// expected is when the courier apps expect every order under way to arrive.
-func (d *driver) expected() map[string]int64 {
-	out := map[string]int64{}
-	for _, c := range d.couriers {
-		t, from := c.leftAt, c.location
-		for _, s := range c.route {
-			o := d.orders[s.OrderID]
-			to := stopPlace(o, s)
-			made := t + travel(from, to)
-			if s.Action == engine.ActionPickup {
-				made = max(made, o.ready)
-			}
-			made = max(made, d.highest)
-			if s.Action == engine.ActionDropoff {
-				out[s.OrderID] = made
-			}
-			t, from = made, to
-		}
-	}
-	return out
+type reportBody struct {
+	Event   string `json:"event"`
+	OrderID string `json:"order_id"`
+	At      *int64 `json:"at"`
 }
 
-func (d *driver) leave(id string, at int64) {
-	c := d.couriers[id]
-	c.leftAt = at
-	next := c.route[0]
-	o := d.orders[next.OrderID]
-	made := at + travel(c.location, stopPlace(o, next))
-	if next.Action == engine.ActionPickup {
-		made = max(made, o.ready)
+// settled drops the moments that a late report has since rewritten, and counts
+// the late reports.
+func (c *check) settled() (kept []moment, late int) {
+	highest := int64(0)
+	earliest := make([]int64, len(c.log)+1) // earliest report accepted from each request on
+	earliest[len(c.log)] = 1 << 62
+	var isLate []bool
+	for _, x := range c.log {
+		var b reportBody
+		ok := (x.Status == 200 || x.Status == 201) && json.Unmarshal([]byte(x.Body), &b) == nil && b.At != nil
+		isLate = append(isLate, ok && b.Event != "" && *b.At < highest)
+		if ok {
+			highest = max(highest, *b.At)
+		}
 	}
-	send := made
-	if d.random.Float64() < d.late {
-		send += 1 + d.random.Int64N(600)
+	for i := len(c.log) - 1; i >= 0; i-- {
+		earliest[i] = earliest[i+1]
+		var b reportBody
+		x := c.log[i]
+		if x.Status == 200 && json.Unmarshal([]byte(x.Body), &b) == nil && b.Event != "" && b.At != nil {
+			earliest[i] = min(earliest[i], *b.At)
+		}
+		if isLate[i] {
+			late++
+		}
 	}
-	d.events = append(d.events, event{at: max(send, d.now), kind: 0, courier: id, made: made})
+	for _, m := range c.moments {
+		if earliest[m.logged] > m.At {
+			kept = append(kept, m)
+		}
+	}
+	return kept, late
 }
 
-// apply does what the courier apps do with a successful response. Stage 1 sends
-// dispatches only; later stages also send routes.
-func (d *driver) apply(body, reporter string) {
-	var fx struct {
-		Dispatches []engine.DispatchView `json:"dispatches"`
-		Routes     []engine.RouteView    `json:"routes"`
-	}
-	if err := json.Unmarshal([]byte(body), &fx); err != nil {
-		log.Fatal(err)
-	}
-	next := map[string]engine.StopView{}
-	for id, c := range d.couriers {
-		if id != reporter && len(c.route) > 0 {
-			next[id] = c.route[0]
-		}
-	}
-	touched := map[string]bool{}
-	for _, a := range fx.Dispatches {
-		c := d.couriers[a.CourierID]
-		if len(c.held) >= c.capacity {
-			log.Fatalf("courier %s dispatched beyond its capacity", a.CourierID)
-		}
-		c.held = append(c.held, a.OrderID)
-		c.route = append(c.route, engine.StopView{OrderID: a.OrderID, Action: engine.ActionPickup},
-			engine.StopView{OrderID: a.OrderID, Action: engine.ActionDropoff})
-		touched[a.CourierID] = true
-	}
-	for _, r := range fx.Routes {
-		c := d.couriers[r.CourierID]
-		if len(r.Stops) != len(c.route) {
-			log.Fatalf("route %v does not replace %v", r.Stops, c.route)
-		}
-		for _, s := range r.Stops {
-			if !slices.Contains(c.route, s) {
-				log.Fatalf("route %v names a stop %s does not owe", r.Stops, r.CourierID)
-			}
-		}
-		if was, onWay := next[r.CourierID]; onWay && r.Stops[0] != was {
-			log.Fatalf("courier %s was on its way to %v and was sent to %v", r.CourierID, was, r.Stops[0])
-		}
-		c.route = slices.Clone(r.Stops)
-	}
-	for _, seed := range d.day.Reset.Couriers {
-		if _, onWay := next[seed.ID]; touched[seed.ID] && !onWay && seed.ID != reporter {
-			d.leave(seed.ID, d.highest)
-		}
-	}
-	if reporter != "" && len(d.couriers[reporter].route) > 0 {
-		d.leave(reporter, d.highest)
-	}
-}
-
-func (d *driver) place(i int) {
-	o := d.day.Orders[i]
-	rest := d.day.Reset.Restaurants[o.Restaurant]
-	body := fmt.Sprintf(`{"restaurant_id":%q,"dropoff":{"x":%d,"y":%d},"price":%d,"at":%d}`,
-		rest.ID, o.Dropoff.X, o.Dropoff.Y, o.Price, d.now)
-	status, reply := d.post("/orders", "tu1", body)
-	switch status {
-	case 409:
-	case 201:
-		var placed struct {
-			Order engine.OrderView `json:"order"`
-		}
-		if err := json.Unmarshal([]byte(reply), &placed); err != nil {
-			log.Fatal(err)
-		}
-		d.orders[placed.Order.OrderID] = &order{pickup: rest.Location, dropoff: o.Dropoff, ready: placed.Order.ReadyAt}
-		d.highest = d.now
-		d.apply(reply, "")
-	default:
-		log.Fatalf("order: %d %s", status, reply)
-	}
-}
-
-func reportBody(s engine.StopView, at int64) string {
-	event := engine.EventDelivered
-	if s.Action == engine.ActionPickup {
-		event = engine.EventPickedUp
-	}
-	return fmt.Sprintf(`{"event":%q,"order_id":%q,"at":%d}`, event, s.OrderID, at)
-}
-
-func (d *driver) report(id string, made int64) {
-	c := d.couriers[id]
-	stop := c.route[0]
-	o := d.orders[stop.OrderID]
-	status, reply := d.post("/couriers/"+id+"/reports", c.token, reportBody(stop, made))
-	if status != 200 {
-		log.Fatalf("report of %v by %s made at %d, sent at %d: %d %s", stop, id, made, d.now, status, reply)
-	}
-	if made < d.highest {
-		d.lateSent++
-	}
-	d.highest = max(d.highest, made)
-	here := stopPlace(o, stop)
-	var onBoard []*order
-	for _, held := range c.held {
-		if d.orders[held].onBoard {
-			onBoard = append(onBoard, d.orders[held])
-		}
-	}
-	for _, x := range onBoard {
-		x.pay += model.LegShare(c.location, here, len(onBoard))
-	}
-	c.location, c.reported = here, made
-	c.route = c.route[1:]
-	if stop.Action == engine.ActionPickup {
-		o.onBoard = true
-	} else {
-		o.onBoard = false
-		c.held = slices.DeleteFunc(c.held, func(h string) bool { return h == stop.OrderID })
-		_, d.fees[stop.OrderID], _ = model.Split(d.price(stop.OrderID), o.pay)
-	}
-	d.apply(reply, id)
-}
-
-// price asks the service for an order's price.
-func (d *driver) price(id string) int64 {
-	var o engine.OrderView
-	d.get("/orders/"+id, &o)
-	return o.Price
-}
-
-// play advances the day to the tick at until and reports whether anything is
-// still to happen.
-func (d *driver) play(until int64) bool {
-	for tick := d.highest/60*60 + 60; tick <= until; tick += 60 {
-		for {
-			best := -1
-			for i, e := range d.events {
-				if e.at <= tick && (best < 0 || e.at < d.events[best].at || e.at == d.events[best].at && e.kind < d.events[best].kind) {
-					best = i
-				}
-			}
-			if best < 0 {
-				break
-			}
-			e := d.events[best]
-			d.events = slices.Delete(d.events, best, best+1)
-			d.now = max(d.now, e.at)
-			if e.kind == 1 {
-				// A customer's request cannot be older than the day.
-				d.now = max(d.now, d.highest)
-				d.place(e.request)
-			} else {
-				d.report(e.courier, e.made)
-			}
-		}
-		d.now = tick
-		status, reply := d.post("/ticks", "ops", fmt.Sprintf(`{"at":%d}`, tick))
-		if status != 200 {
-			log.Fatalf("tick: %d %s", status, reply)
-		}
-		d.highest = tick
-		d.apply(reply, "")
-		if d.every > 0 && tick/60%d.every == 0 {
-			m := moment{At: tick, Orders: d.pages("/orders", "orders")}
-			d.get("/summary", &m.Summary)
-			d.moments = append(d.moments, m)
-		}
-	}
-	return len(d.events) > 0
-}
-
-func (d *driver) snapshot() history {
-	h := history{Exchanges: slices.Clone(d.log), Moments: slices.Clone(d.moments), Orders: d.pages("/orders", "orders"),
-		Ledger: d.pages("/ledger", "entries"), Couriers: d.couriersNow(), ETA: d.expected()}
-	d.get("/summary", &h.Summary)
-	return h
+func (c *check) snapshot(s *sim.Remote, eta map[string]int64) (history, int) {
+	moments, late := c.settled()
+	h := history{Exchanges: slices.Clone(c.log), Moments: moments, Orders: pages(s, "/orders", "orders"),
+		Ledger: pages(s, "/ledger", "entries"), Couriers: c.couriersOf(s), ETA: eta}
+	get(s, "/summary", &h.Summary)
+	return h, late
 }
 
 func same(what string, got, want any) {
@@ -423,70 +181,84 @@ func same(what string, got, want any) {
 	}
 }
 
-// asKnownBy removes from an order read from stage 3 what the service of the
-// history did not say, checking that there is nothing to say: no order of an
-// earlier stage is scheduled, and a read of the past has no estimate.
-func asKnownBy(when string, o, known map[string]any, eta *int64) map[string]any {
-	if _, ok := known["eta"]; ok {
-		return o
+// added removes from a view the fields the service of the history did not have,
+// checking that each says that nothing of the kind has happened. A stage 4
+// service must have them all.
+func added(when string, stage int, got, old, defaults map[string]any) map[string]any {
+	for field, want := range defaults {
+		if _, had := old[field]; had {
+			continue
+		}
+		v, ok := got[field]
+		if !ok && stage < 4 {
+			continue
+		}
+		if !ok || !reflect.DeepEqual(v, want) {
+			log.Fatalf("%s: %s of %v, want %v", when, field, got, want)
+		}
+		delete(got, field)
 	}
-	if v, ok := o["scheduled_for"]; !ok || v != nil {
-		log.Fatalf("%s: scheduled_for of %v", when, o)
-	}
-	got, ok := o["eta"]
-	switch {
-	case !ok, eta == nil && got != nil:
-		log.Fatalf("%s: eta of %v, expected none", when, o)
-	case eta != nil && got != float64(*eta):
-		log.Fatalf("%s: eta of %v, the courier apps expect %d", when, o, *eta)
-	}
-	delete(o, "scheduled_for")
-	delete(o, "eta")
-	return o
+	return got
 }
 
-// verify checks that the service at d.base agrees with the history. A history of
-// an earlier stage knows nothing of later fields, which must follow from it.
-func (d *driver) verify(h history, when string) {
+var (
+	orderDefaults = map[string]any{"scheduled_for": nil, "cancelled_at": nil, "second_restaurant_id": nil,
+		"second_ready_at": nil, "second_picked_up_at": nil}
+	ledgerDefaults  = map[string]any{"second_restaurant_id": nil, "second_restaurant": float64(0)}
+	summaryDefaults = map[string]any{"cancelled": float64(0)}
+)
+
+// verify checks that a service of the given stage agrees with the history.
+func (c *check) verify(s *sim.Remote, h history, when string) {
 	before := time.Now()
 	for _, x := range h.Exchanges {
-		status, reply := d.send("POST", x.Path, x.Token, x.Key, x.Body)
-		if status != x.Status || reply != x.Reply {
-			log.Fatalf("%s: repeat of %s %s: %d %s\nfirst: %d %s", when, x.Path, x.Body, status, reply, x.Status, x.Reply)
+		r := s.Send("POST", x.Path, x.Token, x.Key, x.Body)
+		if r.Status != x.Status || string(r.Body) != x.Reply {
+			log.Fatalf("%s: repeat of %s %s: %d %s\nfirst: %d %s", when, x.Path, x.Body, r.Status, r.Body, x.Status, x.Reply)
 		}
 	}
-	orders := d.pages("/orders", "orders")
+	orders := pages(s, "/orders", "orders")
 	if len(orders) != len(h.Orders) {
 		log.Fatalf("%s: %d orders, want %d", when, len(orders), len(h.Orders))
 	}
 	estimates := 0
 	for i, o := range orders {
-		var eta *int64
-		if v, ok := h.ETA[o["order_id"].(string)]; ok {
-			eta = &v
-			estimates++
-			if got := o["eta"]; got != float64(v) {
-				log.Fatalf("%s: eta of %v, the courier apps expect %d", when, o, v)
+		if s.Stage >= 3 {
+			want, underway := h.ETA[o["order_id"].(string)]
+			if underway {
+				estimates++
 			}
-		} else if o["eta"] != nil {
-			log.Fatalf("%s: eta of %v, expected none", when, o)
+			if underway && o["eta"] != float64(want) || !underway && o["eta"] != nil {
+				log.Fatalf("%s: eta of %v, the courier apps expect %d (%t)", when, o, want, underway)
+			}
+			if _, had := h.Orders[i]["eta"]; !had {
+				delete(o, "eta")
+			}
 		}
-		same(when+": order", asKnownBy(when, o, h.Orders[i], eta), h.Orders[i])
+		same(when+": order", added(when, s.Stage, o, h.Orders[i], orderDefaults), h.Orders[i])
 	}
-	if estimates != len(h.ETA) {
+	if s.Stage >= 3 && estimates != len(h.ETA) {
 		log.Fatalf("%s: %d estimates, the apps have %d", when, estimates, len(h.ETA))
 	}
-	same(when+": ledger", d.pages("/ledger", "entries"), h.Ledger)
+	ledger := pages(s, "/ledger", "entries")
+	if len(ledger) != len(h.Ledger) {
+		log.Fatalf("%s: %d ledger entries, want %d", when, len(ledger), len(h.Ledger))
+	}
+	for i, e := range ledger {
+		added(when, s.Stage, e, h.Ledger[i], ledgerDefaults)
+	}
+	same(when+": ledger", ledger, h.Ledger)
 	var summary map[string]any
-	d.get("/summary", &summary)
-	same(when+": summary", summary, h.Summary)
-	couriers := d.couriersNow()
-	for i, c := range couriers {
+	get(s, "/summary", &summary)
+	same(when+": summary", added(when, s.Stage, summary, h.Summary, summaryDefaults), h.Summary)
+	couriers := c.couriersOf(s)
+	for i, v := range couriers {
+		old := h.Couriers[i]
 		want := map[string]any{}
-		for k, v := range h.Couriers[i] {
-			want[k] = v
+		for k, x := range old {
+			want[k] = x
 		}
-		if _, ok := want["capacity"]; !ok { // a stage 1 record
+		if _, ok := want["capacity"]; !ok && s.Stage >= 2 { // a stage 1 record
 			want["capacity"] = float64(1)
 			ids, route := []any{}, []any{}
 			stop := func(action string) any {
@@ -500,67 +272,73 @@ func (d *driver) verify(h history, when string) {
 			}
 			want["order_ids"], want["route"] = ids, route
 		}
-		want["shift"] = h.Couriers[i]["shift"]
-		same(fmt.Sprintf("%s: courier %v", when, c["courier_id"]), c, want)
+		got := added(when, s.Stage, v, old, map[string]any{"offline": false})
+		if s.Stage >= 3 {
+			if _, had := want["shift"]; !had {
+				want["shift"] = nil
+			}
+		}
+		same(fmt.Sprintf("%s: courier %v", when, v["courier_id"]), got, want)
 	}
-	var list struct {
-		Couriers []map[string]any `json:"couriers"`
-	}
-	d.get("/couriers", &list)
-	same(when+": GET /couriers", list.Couriers, couriers)
 	reads := 0
 	for _, m := range h.Moments {
+		if s.Stage < 2 {
+			break
+		}
 		var past map[string]any
-		d.get(fmt.Sprintf("/summary?as_of=%d", m.At), &past)
-		same(fmt.Sprintf("%s: summary as of %d", when, m.At), past, m.Summary)
+		get(s, fmt.Sprintf("/summary?as_of=%d", m.At), &past)
+		same(fmt.Sprintf("%s: summary as of %d", when, m.At), added(when, s.Stage, past, m.Summary, summaryDefaults), m.Summary)
 		placed := map[string]bool{}
 		for k, o := range m.Orders {
 			placed[o["order_id"].(string)] = true
-			if k%7 == int(m.At/300)%7 { // a rotating sample of the orders
-				var then map[string]any
-				d.get(fmt.Sprintf("/orders/%s?as_of=%d", o["order_id"], m.At), &then)
-				// Moments were read live before the upgrade: stage 1 and 2 have
-				// no estimate, and neither does a read of the past.
-				same(fmt.Sprintf("%s: order %s as of %d", when, o["order_id"], m.At), asKnownBy(when, then, o, nil), o)
-				reads++
+			if k%7 != int(m.At/300)%7 { // a rotating sample of the orders
+				continue
 			}
+			var then map[string]any
+			get(s, fmt.Sprintf("/orders/%s?as_of=%d", o["order_id"], m.At), &then)
+			if _, had := o["eta"]; !had && s.Stage >= 3 {
+				if then["eta"] != nil {
+					log.Fatalf("%s: a read of the past with an estimate: %v", when, then)
+				}
+				delete(then, "eta")
+			}
+			same(fmt.Sprintf("%s: order %s as of %d", when, o["order_id"], m.At),
+				added(when, s.Stage, then, o, orderDefaults), o)
+			reads++
 		}
 		for _, o := range h.Orders {
 			if id := o["order_id"].(string); !placed[id] {
-				status, body := d.send("GET", fmt.Sprintf("/orders/%s?as_of=%d", id, m.At), "ops", nil, "")
-				if status != 404 {
-					log.Fatalf("%s: order %s did not exist at %d: %d %s", when, id, m.At, status, body)
+				r := s.Send("GET", fmt.Sprintf("/orders/%s?as_of=%d", id, m.At), "ops", nil, "")
+				if r.Status != 404 {
+					log.Fatalf("%s: order %s did not exist at %d: %d %s", when, id, m.At, r.Status, r.Body)
 				}
 				break
 			}
 		}
 	}
-	fmt.Printf("ok  %-34s %d responses repeated, %d past summaries and %d past orders match, %d estimates agree (%s)\n",
+	fmt.Printf("ok  %-36s %4d responses repeated, %2d past summaries and %3d past orders match, %2d estimates agree (%s)\n",
 		when, len(h.Exchanges), len(h.Moments), reads, estimates, time.Since(before).Round(time.Millisecond))
 }
 
-func (d *driver) transfer(from, to string) []byte {
-	d.base = from
-	status, doc := d.send("GET", "/_test/export", "", nil, "")
-	if status != 200 {
-		log.Fatalf("export: %d %s", status, doc)
+func transfer(from, to *sim.Remote) []byte {
+	doc := from.Send("GET", "/_test/export", "", nil, "")
+	if doc.Status != 200 {
+		log.Fatalf("export: %d %s", doc.Status, doc.Body)
 	}
-	d.base = to
-	if status, body := d.send("POST", "/_test/import", "", nil, doc); status != 204 {
-		log.Fatalf("import into %s: %d %s", to, status, body)
+	if r := to.Send("POST", "/_test/import", "", nil, string(doc.Body)); r.Status != 204 {
+		log.Fatalf("import into %s: %d %s", to.Base, r.Status, r.Body)
 	}
-	return []byte(doc)
+	return doc.Body
 }
 
-func (d *driver) restart(command string) {
+func restart(command string, s *sim.Remote) {
 	c := exec.Command("sh", "-c", command)
 	c.Stderr = os.Stderr
 	if err := c.Run(); err != nil {
 		log.Fatalf("restart: %v", err)
 	}
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(100 * time.Millisecond) {
-		if resp, err := d.client.Get(d.base + "/health"); err == nil {
-			resp.Body.Close()
+		if s.Send("GET", "/health", "", nil, "").Status == 200 {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -569,222 +347,182 @@ func (d *driver) restart(command string) {
 	}
 }
 
-// stale sends, for every courier under way that has reported before, its next
-// stop with an at just before that report, which must be refused as stale.
-func (d *driver) stale() int {
-	sent := 0
-	for _, seed := range d.day.Reset.Couriers {
-		c := d.couriers[seed.ID]
-		if len(c.route) == 0 || c.reported == 0 {
-			continue
-		}
-		status, reply := d.post("/couriers/"+seed.ID+"/reports", c.token, reportBody(c.route[0], c.reported-1))
-		if status != 409 || !strings.Contains(reply, "stale_time") {
-			log.Fatalf("a report before the courier's last one: %d %s", status, reply)
-		}
-		sent++
+// describe prints how far along the day is and requires that the move proves
+// something.
+func describe(stage int, p sim.Probe, h history, late int) {
+	couriers, orders, codes := map[any]int{}, map[any]int{}, map[int]int{}
+	for _, v := range h.Couriers {
+		couriers[v["status"]]++
 	}
-	return sent
-}
-
-// midway reports whether couriers are under way to pickups and to drop-offs and
-// some orders wait for dispatch.
-func (d *driver) midway() bool {
-	to := map[string]bool{}
-	for _, c := range d.couriers {
-		if len(c.route) > 0 {
-			to[c.route[0].Action] = true
-		}
-	}
-	placed := d.pages("/orders?status=placed&", "orders")
-	return to[engine.ActionPickup] && to[engine.ActionDropoff] && len(placed) > 0
-}
-
-// reset loads the day into a service of the given stage.
-func (d *driver) reset(stage string) {
-	var couriers []map[string]any
-	for _, seed := range d.day.Reset.Couriers {
-		c := map[string]any{"courier_id": seed.ID, "location": seed.Location, "token": seed.Token}
-		capacity := 1
-		if stage != "1" && seed.Capacity > 0 {
-			c["capacity"], capacity = seed.Capacity, seed.Capacity
-		}
-		couriers = append(couriers, c)
-		d.couriers[seed.ID] = &courier{token: seed.Token, location: seed.Location, capacity: capacity}
-	}
-	body, err := json.Marshal(map[string]any{"restaurants": d.day.Reset.Restaurants, "couriers": couriers,
-		"customers": d.day.Reset.Customers, "ops_token": d.day.Reset.OpsToken})
-	if err != nil {
-		log.Fatal(err)
-	}
-	if status, reply := d.send("POST", "/_test/reset", "", nil, string(body)); status != 204 {
-		log.Fatalf("reset: %d %s", status, reply)
-	}
-}
-
-func describe(stage string, d *driver, h history) {
-	statuses := map[any]int{}
-	for _, c := range h.Couriers {
-		statuses[c["status"]]++
-	}
-	orders := map[any]int{}
 	for _, o := range h.Orders {
 		orders[o["status"]]++
 	}
-	codes := map[int]int{}
 	for _, x := range h.Exchanges {
 		codes[x.Status]++
 	}
-	fmt.Printf("stage %s at %d: couriers %v, orders %v, stored responses by status %v\n", stage, d.highest, statuses, orders, codes)
-	if statuses["to_pickup"] == 0 || statuses["to_dropoff"] == 0 || orders["delivered"] == 0 || orders["placed"] == 0 || codes[409] == 0 {
+	fmt.Printf("stage %d at %d: couriers %v, orders %v, late reports so far %d, stored responses by status %v\n",
+		stage, p.Highest, couriers, orders, late, codes)
+	if couriers["to_pickup"] == 0 || couriers["to_dropoff"] == 0 || orders["delivered"] == 0 || orders["placed"] == 0 ||
+		codes[409] == 0 || stage == 3 && late == 0 {
 		log.Fatal("the day is not far enough along to prove the upgrade; choose another -cut or -seed")
 	}
 }
 
 func main() {
-	path := flag.String("path", "1-2-3", "services the day goes through: 1-3, 2-3 or 1-2-3")
-	stage1 := flag.String("stage1", "http://localhost:8001", "running stage 1 service")
-	stage2 := flag.String("stage2", "http://localhost:8002", "running stage 2 service")
-	next := flag.String("new", "http://localhost:8003", "running stage 3 service")
-	second := flag.String("second", "http://localhost:8004", "another running stage 3 service")
-	restart := flag.String("restart", "", "command that kills and restarts the stage 3 service")
-	cut := flag.Int64("cut", 5400, "time of day of the first upgrade")
-	fixture := flag.String("fixture", "", "directory to write the document imported into stage 3 and its history to")
-	every := flag.Int64("every", 5, "ticks between the moments noted before the upgrade")
+	path := flag.String("path", "1-2-3-4", "stages the day goes through, ascending and ending in 4")
+	urls := map[int]*string{
+		1: flag.String("stage1", "http://localhost:8001", "running stage 1 service"),
+		2: flag.String("stage2", "http://localhost:8002", "running stage 2 service"),
+		3: flag.String("stage3", "http://localhost:8003", "running stage 3 service"),
+		4: flag.String("new", "http://localhost:8004", "running stage 4 service"),
+	}
+	second := flag.String("second", "http://localhost:8005", "another running stage 4 service")
+	restartCommand := flag.String("restart", "", "command that kills and restarts the stage 4 service")
+	cut := flag.Int64("cut", 3600, "time of day of the first move; the others follow at multiples of it")
+	fixture := flag.String("fixture", "", "directory to write the document imported into stage 4 and its history to")
+	every := flag.Int64("every", 5, "ticks between the moments noted before the last move")
 	seed := flag.Uint64("seed", 7, "day to generate")
-	late := flag.Float64("late", 0.25, "share of reports arriving late after the upgrade")
 	flag.Parse()
 
-	stages := strings.Split(*path, "-")
-	scenario := sim.Scenario{Restaurants: 6, Couriers: 7, Orders: 220, Day: 3 * 3600, Area: 50, Radius: 18}
-	if stages[0] != "1" {
-		scenario.Seats, scenario.Orders = []int{1, 2, 3, 4}, 300
+	var stages []int
+	for _, part := range strings.Split(*path, "-") {
+		s, err := strconv.Atoi(part)
+		if err != nil || s < 1 || s > 4 || len(stages) > 0 && s <= stages[len(stages)-1] {
+			log.Fatalf("path %q", *path)
+		}
+		stages = append(stages, s)
 	}
-	day := scenario.Generate(*seed)
-	d := &driver{
-		day: day, client: &http.Client{Timeout: 30 * time.Second}, every: *every,
-		couriers: map[string]*courier{}, orders: map[string]*order{}, fees: map[string]int64{},
-		random: rand.New(rand.NewPCG(*seed, 99)),
+	if len(stages) < 2 || stages[len(stages)-1] != 4 {
+		log.Fatalf("path %q must move into stage 4", *path)
 	}
-	url := map[string]string{"1": *stage1, "2": *stage2}
-	d.base = url[stages[0]]
-	d.reset(stages[0])
-	for i, o := range day.Orders {
-		d.events = append(d.events, event{at: o.At, kind: 1, request: i})
+	first := stages[0]
+	scenario := sim.Scenario{Restaurants: 6, Couriers: 8, Orders: 90 * (len(stages) + 2), Day: *cut * int64(len(stages)+1),
+		Area: 50, Radius: 18, Scheduled: 0.15, Late: 0.3, Two: 0.25, Cancels: 0.12, Offline: 0.3, Undo: 0.08}
+	if first >= 2 {
+		scenario.Seats = []int{1, 2, 3, 4}
+	}
+	if first >= 3 {
+		scenario.Traffic, scenario.Shifts = "rush", "staggered"
+	}
+	c := &check{day: scenario.Generate(*seed), every: *every}
+	remote := func(stage int) *sim.Remote { return sim.NewRemote(*urls[stage], stage, &c.log) }
+	c.current = remote(first)
+
+	course := sim.Course{Stage: first, Ticked: c.ticked, Verify: 7}
+	for k := 1; k < len(stages); k++ {
+		from, to := stages[k-1], stages[k]
+		target := remote(to)
+		course.Moves = append(course.Moves, sim.Move{
+			Service: target, Stage: to, From: *cut * int64(k), TakeBack: to == 4,
+			Enter: func(p sim.Probe) error {
+				source := c.current
+				h, late := c.snapshot(source, p.ETA)
+				describe(from, p, h, late)
+				if from < 3 {
+					for _, o := range h.Orders {
+						if _, ok := o["eta"]; ok {
+							log.Fatal("the earlier service already gives estimates")
+						}
+					}
+				}
+				doc := transfer(source, target)
+				c.current = target
+				c.verify(target, h, fmt.Sprintf("imported from stage %d into %d", from, to))
+				if to < 4 {
+					c.moments = h.Moments
+					return nil
+				}
+				if *fixture != "" {
+					name := fmt.Sprintf("stage%d", from)
+					if first < from {
+						name += "-mixed"
+					}
+					data, err := json.MarshalIndent(h, "", " ")
+					if err == nil {
+						err = os.WriteFile(filepath.Join(*fixture, name+"-export.json"), doc, 0o644)
+					}
+					if err == nil {
+						err = os.WriteFile(filepath.Join(*fixture, name+"-history.json"), data, 0o644)
+					}
+					if err != nil {
+						return err
+					}
+				}
+				if *restartCommand != "" {
+					restart(*restartCommand, target)
+					c.verify(target, h, "after a restart")
+				}
+				// A copy of the imported state, taken before the day goes on.
+				other := sim.NewRemote(*second, 4, nil)
+				transfer(target, other)
+				c.verify(other, h, "after a further export and import")
+				// Reports older than a courier's last one are still too old.
+				refused := 0
+				for _, v := range p.Couriers {
+					if len(v.Route) == 0 || v.Reported == 0 {
+						continue
+					}
+					at := v.Reported - 1
+					event := engine.EventDelivered
+					if v.Route[0].Action == engine.ActionPickup {
+						event = engine.EventPickedUp
+					}
+					call := engine.Call{Token: v.Token, Path: "/couriers/" + v.ID + "/reports",
+						Keys: []string{"stale-" + v.ID}}
+					r := target.Report(call, v.ID, engine.ReportBody{Event: event, OrderID: v.Route[0].OrderID, At: at}, nil)
+					if r.Status != 409 || !strings.Contains(string(r.Body), "stale_time") {
+						return fmt.Errorf("a report before the courier's last one: %d %s", r.Status, r.Body)
+					}
+					refused++
+				}
+				if refused == 0 {
+					return fmt.Errorf("no courier under way had reported before")
+				}
+				fmt.Printf("ok  %d reports older than their courier's last one refused\n", refused)
+				return nil
+			},
+		})
 	}
 
-	// The first part of the day, with some refusals among the replies.
-	d.play(*cut / 2)
-	d.post("/ticks", "ops", `{"at":0}`)
-	d.post("/couriers/c000/reports", "tc000", fmt.Sprintf(`{"event":"delivered","order_id":"none","at":%d}`, d.highest))
-	d.play(*cut)
-	before := d.snapshot()
-	describe(stages[0], d, before)
-
-	if stages[0] == "1" && stages[1] == "2" {
-		d.transfer(*stage1, *stage2)
-		// Stage 2 knows routes: record the day as it reads it.
-		d.moments = nil
-		for _, c := range d.couriers {
-			c.capacity = 1
-		}
-		// Go on until couriers are on both kinds of leg, with orders waiting.
-		at := *cut + *cut/2
-		d.play(at)
-		for ; at < 2**cut && !d.midway(); at += 60 {
-			d.play(at + 60)
-		}
-		before = d.snapshot()
-		describe("2", d, before)
+	result, err := sim.RunCourse(c.day, c.current, course)
+	if err != nil {
+		log.Fatal(err)
 	}
-	for _, o := range before.Orders {
-		if _, ok := o["eta"]; ok {
-			log.Fatal("the earlier service already gives estimates")
+	last := c.current
+	if last.Stage != 4 {
+		log.Fatal("the day ended before it reached stage 4")
+	}
+	// The whole day, read back.
+	end, late := c.snapshot(last, map[string]int64{})
+	end.Moments = nil
+	two := 0
+	for _, o := range end.Orders {
+		if o["second_restaurant_id"] != nil {
+			two++
 		}
 	}
-	source := url[stages[len(stages)-2]]
-
-	doc := d.transfer(source, *next)
-	if *fixture != "" {
-		name := "stage1"
-		if stages[len(stages)-2] == "2" {
-			name = "stage2" + strings.Repeat("-mixed", map[bool]int{true: 1}[stages[0] == "2"])
-		}
-		h, err := json.MarshalIndent(before, "", " ")
-		if err == nil {
-			err = os.WriteFile(filepath.Join(*fixture, name+"-export.json"), doc, 0o644)
-		}
-		if err == nil {
-			err = os.WriteFile(filepath.Join(*fixture, name+"-history.json"), h, 0o644)
-		}
-		if err != nil {
-			log.Fatal(err)
+	// The estimates of what is still under way at the end are the service's own.
+	for _, o := range end.Orders {
+		if v, ok := o["eta"].(float64); ok {
+			end.ETA[o["order_id"].(string)] = int64(v)
 		}
 	}
-	d.verify(before, "imported into stage 3")
-	if *restart != "" {
-		d.restart(*restart)
-		d.verify(before, "after a restart")
+	c.verify(last, end, "end of the day")
+	if *restartCommand != "" {
+		restart(*restartCommand, last)
+		c.verify(last, end, "end of day after a restart")
 	}
-	// A copy of the imported state, taken before the day goes on.
-	d.transfer(*next, *second)
-	d.verify(before, "after a further export and import")
-
-	// Stage 3 carries the day to its end.
-	d.base = *next
-	refused := d.stale()
-	d.every, d.late = 0, *late
-	settled := len(before.Ledger)
-	end := d.highest
-	checks := 0
-	for more := true; more; {
-		end += 600
-		more = d.play(end)
-		expected := d.expected()
-		for _, o := range d.pages("/orders", "orders") {
-			want, underway := expected[o["order_id"].(string)]
-			if underway && o["eta"] != float64(want) || !underway && o["eta"] != nil {
-				log.Fatalf("at %d: eta of %v, the courier apps expect %d (%t)", d.highest, o, want, underway)
-			}
-			if underway {
-				checks++
-			}
-		}
-		if end > 100*3600 {
-			log.Fatal("the day does not end")
-		}
+	other := sim.NewRemote(*second, 4, nil)
+	transfer(last, other)
+	c.verify(other, end, "end of day after export and import")
+	fmt.Printf("day finished: %d orders accepted (%d from two restaurants), %d delivered, %d cancelled, %d couriers offline, "+
+		"%d orders given back, %d reports taken back (%d of them accepted before the upgrade), %d late reports\n",
+		result.Accepted, two, result.Delivered, result.Cancelled, result.Offline, result.Returned, result.Undone,
+		result.UndoneAcross, late)
+	if result.Cancelled == 0 || result.Offline == 0 || result.UndoneAcross == 0 || result.Undone == result.UndoneAcross ||
+		two == 0 || late == 0 {
+		log.Fatal("the day did not continue with everything stage 4 adds")
 	}
-	after := d.snapshot()
-	same("entries settled before the upgrade", after.Ledger[:settled], before.Ledger)
-	for _, e := range after.Ledger[settled:] {
-		id := e["order_id"].(string)
-		if want := d.fees[id]; int64(e["courier"].(float64)) != want ||
-			int64(e["restaurant"].(float64)+e["courier"].(float64)+e["platform"].(float64)) != int64(e["price"].(float64)) {
-			log.Fatalf("ledger entry %v: the courier should get %d", e, want)
-		}
-	}
-	waiting := 0
-	for _, o := range after.Orders {
-		if o["status"] != "delivered" {
-			waiting++
-		}
-	}
-	fmt.Printf("stage 3 finished the day at %d: %d orders, %d delivered (%d of them after the upgrade), %d not delivered; "+
-		"%d late reports accepted, %d older reports refused, %d estimates checked\n",
-		d.highest, len(after.Orders), len(after.Ledger), len(after.Ledger)-settled, waiting, d.lateSent, refused, checks)
-	if waiting > 0 || len(after.Ledger) == settled || d.lateSent == 0 || refused == 0 || checks == 0 {
-		log.Fatal("the day did not continue properly")
-	}
-	// Late reports have rewritten parts of the past of the day since the upgrade.
-	after.Moments = before.Moments
-	d.verify(after, "end of the day")
-	if *restart != "" {
-		d.restart(*restart)
-		d.verify(after, "end of day after a restart")
-	}
-	d.transfer(*next, *second)
-	d.verify(after, "end of day after export and import")
-	var buf bytes.Buffer
-	_ = json.NewEncoder(&buf).Encode(after.Summary)
-	fmt.Printf("PASS  path %s, summary %s", *path, buf.String())
+	summary, _ := json.Marshal(end.Summary)
+	fmt.Printf("PASS  path %s, seed %d, summary %s\n", *path, *seed, summary)
 }

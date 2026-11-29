@@ -31,9 +31,12 @@ type Result struct {
 	Offline   int // couriers that went offline
 	Returned  int // orders that went back to placed
 	Undone    int // reports taken back
-	Requests  int
-	MaxCall   time.Duration // slowest engine call
-	TotalCall time.Duration
+	// UndoneAcross counts the reports taken back that an earlier service had
+	// accepted.
+	UndoneAcross int
+	Requests     int
+	MaxCall      time.Duration // slowest engine call
+	TotalCall    time.Duration
 }
 
 // The kinds of event, in the order of processing within a second.
@@ -131,6 +134,9 @@ type simCourier struct {
 	taking   *undo // what it needs to take back a report sent by mistake
 	mistakes int   // counts the reports it sent by mistake
 	mistaken map[engine.StopView]bool
+	last     *undo // what taking back its last report would restore, nil if it was no stop
+	reports  int   // reports of stops it has made
+	reported int64 // the at of its last report
 }
 
 // undo is what a courier app remembers of a report it may take back.
@@ -179,6 +185,9 @@ type world struct {
 	// end of the day.
 	verify int
 	ticks  int
+	stage  int // of the service the apps are talking to
+	moves  []Move
+	ticked func(stage int, at int64) error
 }
 
 // rate is the seconds a block takes at time t, read from the day's table the long
@@ -293,11 +302,14 @@ func (w *world) leave(ci int, at int64) {
 	next := c.route[0]
 	o := w.orders[next.OrderID]
 	arrive := max(at+w.travel(c.location, stopPlace(o, next), at), stopReady(o, next))
-	send := max(arrive+w.day.delay(o.request, next.Action), w.now)
+	send := max(arrive, w.now)
+	if w.stage >= 3 {
+		send = max(arrive+w.day.delay(o.request, next.Action), w.now)
+	}
 	c.arrives = send
 	w.push(event{at: send, kind: evReport, courier: ci, leg: c.leg, stop: next, made: arrive})
 	if wrong, into, _ := w.day.mistake(o.request, next.Action); wrong && !c.mistaken[next] && !c.leaving &&
-		c.taking == nil {
+		c.taking == nil && w.stage >= 4 {
 		earliest := max(w.now+1, stopReady(o, next))
 		if earliest < arrive {
 			when := earliest + int64(into*float64(arrive-earliest))
@@ -347,7 +359,7 @@ func (w *world) apply(at int64, body []byte, reporter int, leaves bool) error {
 	if err := json.Unmarshal(body, &fx); err != nil {
 		return err
 	}
-	if fx.Dispatches == nil || fx.Routes == nil {
+	if fx.Dispatches == nil || fx.Routes == nil && w.stage >= 2 {
 		return fmt.Errorf("at %d: response lacks dispatches or routes: %s", at, body)
 	}
 	// Where each courier was heading before this response.
@@ -424,7 +436,7 @@ func (w *world) apply(at int64, body []byte, reporter int, leaves bool) error {
 	if reporter >= 0 && leaves && len(w.couriers[reporter].route) > 0 {
 		w.leave(reporter, at)
 	}
-	if fx.Courier != nil {
+	if fx.Courier != nil && w.stage >= 2 {
 		ci := w.index[fx.Courier.CourierID]
 		c := w.couriers[ci]
 		if !slices.Equal(fx.Courier.Route, c.route) || !slices.Equal(fx.Courier.OrderIDs, c.held) ||
@@ -450,6 +462,9 @@ func (w *world) apply(at int64, body []byte, reporter int, leaves bool) error {
 
 // checkEstimate compares an order view with the apps' own estimate.
 func (w *world) checkEstimate(view *engine.OrderView) error {
+	if w.stage < 3 {
+		return nil
+	}
 	o := w.orders[view.OrderID]
 	underway := view.Status == model.Dispatched || view.Status == model.PickedUp
 	if !underway {
@@ -532,6 +547,8 @@ func (w *world) arrive(ci int, stop engine.StopView, made int64) (*undo, error) 
 		w.fees[stop.OrderID] = min(600+o.pay, o.price-o.price*70/100)
 	}
 	back.kept = len(c.held)
+	c.last, c.reported = back, made
+	c.reports++
 	return back, nil
 }
 
@@ -582,6 +599,7 @@ func (w *world) report(ev event) error {
 func (w *world) goOffline(ci int, at int64) error {
 	c := w.couriers[ci]
 	c.leaving, c.offline = false, true
+	c.last, c.reported = nil, at
 	w.highest = at
 	var back []string
 	for _, id := range c.held {
@@ -633,7 +651,7 @@ func (w *world) mistake(ev event) error {
 func (w *world) takeBack(ci int, at int64) error {
 	c := w.couriers[ci]
 	back := c.taking
-	c.taking = nil
+	c.taking, c.last, c.reported = nil, nil, at
 	w.highest = at
 	since := slices.Clone(c.held[min(back.kept, len(c.held)):])
 	w.giveBack(ci, since)
@@ -686,6 +704,8 @@ func (w *world) takeBack(ci int, at int64) error {
 // place offers an order to the service and checks the order it accepts.
 func (w *world) place(ev event) error {
 	req := w.day.Orders[ev.request]
+	req.Scheduled = req.Scheduled && w.stage >= 3
+	req.Two = req.Two && w.stage >= 4
 	restaurant := w.day.Reset.Restaurants[req.Restaurant]
 	body := engine.PlaceOrderBody{RestaurantID: restaurant.ID, Dropoff: req.Dropoff, Price: req.Price, At: ev.at}
 	ready := ev.at + restaurant.PrepSeconds
@@ -783,18 +803,21 @@ func Run(day Day, policy model.Policy) (Result, error) {
 }
 
 // RunOn plays a day against a service.
-func RunOn(day Day, service Service) (Result, error) { return play(day, service, 0) }
+func RunOn(day Day, service Service) (Result, error) { return play(day, service, Course{Stage: 4}) }
 
 // RunChecked plays a day like RunOn, also compares the estimates of all orders
 // under way with the courier apps' own at every verify-th tick, and at the end of
 // the day reads the past and compares it with their record.
 func RunChecked(day Day, service Service, verify int) (Result, error) {
-	return play(day, service, verify)
+	return play(day, service, Course{Stage: 4, Verify: verify})
 }
 
-func play(day Day, service Service, verify int) (Result, error) {
+func play(day Day, service Service, course Course) (Result, error) {
 	w := &world{
-		verify:  verify,
+		verify:  course.Verify,
+		stage:   course.Stage,
+		moves:   slices.Clone(course.Moves),
+		ticked:  course.Ticked,
 		day:     day,
 		engine:  service,
 		index:   map[string]int{},
@@ -844,7 +867,7 @@ func play(day Day, service Service, verify int) (Result, error) {
 			}
 		case evOffline:
 			switch c := w.couriers[ev.courier]; {
-			case c.taking != nil:
+			case c.taking != nil || w.stage < 4:
 				w.push(event{at: ev.at + 60, kind: evOffline, courier: ev.courier})
 			case len(c.route) == 0:
 				err = w.goOffline(ev.courier, max(ev.at, w.highest))
@@ -854,9 +877,13 @@ func play(day Day, service Service, verify int) (Result, error) {
 		case evOrder:
 			err = w.place(ev)
 		case evCancel:
-			err = w.cancel(ev)
+			if w.stage >= 4 {
+				err = w.cancel(ev)
+			}
 		case evTick:
-			err = w.tick(ev.at, last)
+			if err = w.move(ev.at); err == nil {
+				err = w.tick(ev.at, last)
+			}
 		}
 		if err != nil {
 			return w.result, err
@@ -876,7 +903,12 @@ func (w *world) tick(at, last int64) error {
 	if err := w.apply(at, resp.Body, -1, false); err != nil {
 		return err
 	}
-	if w.ticks++; w.verify > 0 && w.ticks%w.verify == 0 {
+	if w.ticked != nil {
+		if err := w.ticked(w.stage, at); err != nil {
+			return err
+		}
+	}
+	if w.ticks++; w.verify > 0 && w.ticks%w.verify == 0 && w.stage >= 3 {
 		for _, status := range []model.OrderStatus{model.Dispatched, model.PickedUp} {
 			if err := w.checkOrders(status); err != nil {
 				return err
