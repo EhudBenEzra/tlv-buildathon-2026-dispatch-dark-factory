@@ -398,7 +398,8 @@ ALIGNMENT = """() => [...document.querySelectorAll('.courier-grid.row')].map(row
   return {courier: row.dataset.testid, shift: text, lines: Math.max(lines, 1),
           badge: mid(badge) - mid(id), load: mid(load) - mid(id),
           pair: text ? (load.top + shift.bottom) / 2 - mid(id) : 0,
-          below: text ? shift.top - load.bottom : 0};
+          below: text ? shift.top - load.bottom : 0,
+          under: text ? shift.top - Math.max(id.bottom, badge.bottom, load.bottom) : 0};
 })"""
 
 
@@ -435,6 +436,8 @@ def check_alignment(browser, service, base, shots, ok):
                 else:
                     assert abs(row["load"]) <= 1, where
                     assert not row["shift"] or row["below"] >= -1, where
+                    # A long shift stays with its courier, however tall the route makes the row.
+                    assert kind != "long" or row["under"] <= 8, where
             if width in (320, 1151, 1280, 1920):
                 page.screenshot(path=shots / f"align-{day}-{width}x{height}.png")
         wanted = {"none"} if day == "no-shifts" else {"none", "shift", "long"}

@@ -198,8 +198,12 @@ main { max-width: 1500px; margin: 0 auto; padding: 18px clamp(12px, 3vw, 32px) 3
 .courier-grid.row > .load { grid-area: load; align-self: end; }
 .courier-grid.row > .shift { grid-area: shift; align-self: start; }
 .courier-grid.row > .way { grid-area: route; }
-/* Times too long to stand there take the width of the first three columns. */
-.courier-grid.row.long-shift { grid-template-areas: "id status load route" "shift shift shift route"; }
+/* Times too long to stand there take the width of the first three columns. The
+   two lines stay together, however many the route beside them takes. */
+.courier-grid.row.long-shift {
+  grid-template-rows: 1fr auto auto 1fr;
+  grid-template-areas: ". . . route" "id status load route" "shift shift shift route" ". . . route";
+}
 /* Without a shift there is nothing to stack, and the row is a single one. */
 .courier-grid.row.no-shift { grid-template-areas: "id status load route"; }
 /* A load with no shift under it stands level with the courier. */
@@ -317,6 +321,7 @@ main { max-width: 1500px; margin: 0 auto; padding: 18px clamp(12px, 3vw, 32px) 3
   .courier-grid.columns { display: none; }
   .courier-grid.row, .courier-grid.row.long-shift {
     grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-rows: none;
     grid-template-areas: "id status load" "shift shift shift" "route route route";
     row-gap: 4px; padding-top: 8px; padding-bottom: 8px;
   }
