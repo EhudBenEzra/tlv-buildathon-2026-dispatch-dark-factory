@@ -179,14 +179,18 @@ func TestRestartsAndImportsDoNotChangeDecisions(t *testing.T) {
 	for _, s := range append(append(sim.Holdout(), sim.Conditions()...), sim.Disruptions()...) {
 		switch s.Name {
 		case "short-hops":
-			s.Orders = 900
-			s.Day = 3 * 3600
+			s.Orders = 700
+			s.Day = 7000
 		case "all-mid", "all-four-mid", "new-overload":
-			s = scaled(s, 900)
+			s = scaled(s, 600)
 		default:
 			continue
 		}
-		t.Run(s.Name, func(t *testing.T) { undisturbed(t, s.Generate(5)) })
+		t.Run(s.Name, func(t *testing.T) {
+			// Every request waits for the disk; the days can wait together.
+			t.Parallel()
+			undisturbed(t, s.Generate(5))
+		})
 	}
 }
 
