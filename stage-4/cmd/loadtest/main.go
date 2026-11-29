@@ -5,6 +5,8 @@
 //	loadtest -url ... -burst            every order placed at once
 //	loadtest -url ... -traffic secondly -shifts mixed -scheduled 0.5 -late 0.2
 //	loadtest -url ... -storm 600        ticks in flight together against the backlog
+//	loadtest -url ... -two 0.3 -cancels 0.1 -offline 0.2 -undo 0.05
+//	loadtest -url ... -exports 3        exports in flight with every window
 //	loadtest -url ... -crash            expects the service to be killed during the
 //	                                    run; once it answers again, checks that
 //	                                    everything acknowledged is still there
@@ -119,6 +121,14 @@ type courier struct {
 	heading  engine.StopView // the stop it is travelling to
 	underway bool
 	arrival  int64
+	offline  bool
+	undone   engine.StopView // the last stop it took back
+}
+
+// cancellation is a customer's wish to cancel an order at a time.
+type cancellation struct {
+	at    int64
+	order string
 }
 
 // travel is the time of a trip started at time at on this day.
@@ -134,10 +144,15 @@ type run struct {
 	drops    map[string]model.Location
 	pickups  map[string]model.Location
 	ready    map[string]int64
+	seconds  map[string]model.Location
+	later    map[string]int64 // when the second restaurant of an order is ready
 	orders   []string
+	cancels  []cancellation
 	keys     atomic.Int64
 	counts   map[int]int
 	storm    int
+	undo     float64
+	exports  int
 }
 
 func (r *run) key() string { return "k" + strconv.FormatInt(r.keys.Add(1), 10) }
@@ -148,6 +163,9 @@ func (r *run) place(i int, at int64) {
 	wanted := ""
 	if o.Scheduled {
 		wanted = fmt.Sprintf(`,"scheduled_for":%d`, at+rest.PrepSeconds+o.Ahead)
+	}
+	if o.Two {
+		wanted += fmt.Sprintf(`,"second_restaurant_id":%q`, r.day.Reset.Restaurants[o.Second].ID)
 	}
 	body := fmt.Sprintf(`{"restaurant_id":%q,"dropoff":{"x":%d,"y":%d},"price":%d,"at":%d%s}`,
 		rest.ID, o.Dropoff.X, o.Dropoff.Y, o.Price, at, wanted)
@@ -170,6 +188,70 @@ func (r *run) place(i int, at int64) {
 	id := placed.Order.OrderID
 	r.pickups[id], r.drops[id], r.ready[id] = rest.Location, o.Dropoff, placed.Order.ReadyAt
 	r.orders = append(r.orders, id)
+	if o.Two {
+		r.seconds[id], r.later[id] = r.day.Reset.Restaurants[o.Second].Location, *placed.Order.SecondReadyAt
+	}
+	if o.CancelIn > 0 {
+		r.cancels = append(r.cancels, cancellation{at + o.CancelIn, id})
+	}
+}
+
+// due takes out the cancellations whose time has come.
+func (r *run) due(at int64) []cancellation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var now []cancellation
+	r.cancels = slices.DeleteFunc(r.cancels, func(c cancellation) bool {
+		if c.at <= at {
+			now = append(now, c)
+			return true
+		}
+		return false
+	})
+	return now
+}
+
+func (r *run) cancel(order string, at int64) {
+	status, data, ok := r.c.do(request{"cancel", "POST", "/orders/" + order + "/cancel", "tu1", r.key(),
+		fmt.Sprintf(`{"at":%d}`, at)})
+	if !ok {
+		return
+	}
+	r.count(status)
+	if status != 200 && !(status == 409 && bytes.Contains(data, []byte("too_late"))) {
+		log.Fatalf("cancel %s: %d %s", order, status, data)
+	}
+}
+
+// send reports for a courier something that is not a stop made, or takes one
+// back, and returns the courier it leaves.
+func (r *run) send(ci int, kind, body string) (engine.CourierView, bool) {
+	seed := r.day.Reset.Couriers[ci]
+	status, data, ok := r.c.do(request{kind, "POST", "/couriers/" + seed.ID + "/reports", seed.Token, r.key(), body})
+	if !ok {
+		return engine.CourierView{}, false
+	}
+	r.count(status)
+	var answer struct {
+		Courier engine.CourierView `json:"courier"`
+	}
+	if status != 200 || json.Unmarshal(data, &answer) != nil {
+		log.Fatalf("%s %s: %d %s", kind, body, status, data)
+	}
+	return answer.Courier, true
+}
+
+func (r *run) leaves(ci int, at int64) bool {
+	return !r.couriers[ci].offline && r.day.Offline[ci] > 0 && r.day.Offline[ci] <= at
+}
+
+func (r *run) goOffline(ci int, at int64) {
+	r.couriers[ci].offline = true
+	if view, ok := r.send(ci, "offline", fmt.Sprintf(`{"event":"offline","at":%d}`, at)); ok {
+		r.couriers[ci].underway = false
+		r.couriers[ci].location = view.Location
+		r.head(ci, view.Route, at)
+	}
 }
 
 func (r *run) count(status int) {
@@ -191,8 +273,11 @@ func (r *run) head(ci int, route []engine.StopView, at int64) {
 	next := route[0]
 	r.mu.Lock()
 	place, ready := r.drops[next.OrderID], int64(0)
-	if next.Action == engine.ActionPickup {
+	switch next.Action {
+	case engine.ActionPickup:
 		place, ready = r.pickups[next.OrderID], r.ready[next.OrderID]
+	case engine.ActionSecondPickup:
+		place, ready = r.seconds[next.OrderID], r.later[next.OrderID]
 	}
 	r.mu.Unlock()
 	c.heading, c.underway = next, true
@@ -204,10 +289,9 @@ func (r *run) drive(ci int, end int64) {
 	seed := r.day.Reset.Couriers[ci]
 	c := &r.couriers[ci]
 	for c.underway && c.arrival <= end {
-		event := engine.EventDelivered
-		if c.heading.Action == engine.ActionPickup {
-			event = engine.EventPickedUp
-		}
+		event := map[string]string{engine.ActionPickup: engine.EventPickedUp,
+			engine.ActionSecondPickup: engine.EventSecondPickedUp,
+			engine.ActionDropoff:      engine.EventDelivered}[c.heading.Action]
 		when := end
 		if rand.Float64() < r.late {
 			// The app had no signal: it reports the time the stop was made,
@@ -231,6 +315,22 @@ func (r *run) drive(ci int, end int64) {
 		}
 		c.location = answer.Courier.Location
 		c.underway = false
+		// Some couriers, a third of them, report by mistake now and then.
+		stop := c.heading
+		if ci%3 == 0 && stop != c.undone && rand.Float64() < 3*r.undo {
+			c.undone = stop
+			view, ok := r.send(ci, "undo", fmt.Sprintf(`{"event":"undo","order_id":%q,"at":%d}`, stop.OrderID, end))
+			if !ok {
+				return
+			}
+			c.location = view.Location
+			r.head(ci, view.Route, end)
+			continue
+		}
+		if r.leaves(ci, end) {
+			r.goOffline(ci, end)
+			continue
+		}
 		r.head(ci, answer.Courier.Route, end)
 	}
 }
@@ -256,7 +356,7 @@ func (r *run) read(n int, accepted int64) {
 	get := func(kind, path, token string) {
 		r.c.do(request{kind: kind, method: "GET", path: path, token: token})
 	}
-	switch n % 11 {
+	switch n % 12 {
 	case 0:
 		get("summary", "/summary", "ops")
 	case 1:
@@ -277,6 +377,8 @@ func (r *run) read(n int, accepted int64) {
 		get("list-eta", "/orders?status=picked_up&limit=200", "ops")
 	case 9:
 		get("list-eta", "/orders?status=dispatched&limit=200", "ops")
+	case 10:
+		get("list", "/orders?status=cancelled&limit=200", "ops")
 	default:
 		r.mu.Lock()
 		var id string
@@ -337,7 +439,15 @@ func (r *run) play(window int64, reads int, burst bool) {
 			if r.couriers[ci].underway {
 				busy++
 				spawn(func() { r.drive(ci, at) })
+			} else if r.leaves(ci, at) {
+				spawn(func() { r.goOffline(ci, at) })
 			}
+		}
+		for _, c := range r.due(at) {
+			spawn(func() { r.cancel(c.order, at) })
+		}
+		for range r.exports {
+			spawn(func() { r.c.do(request{kind: "export", method: "GET", path: "/_test/export"}) })
 		}
 		spawn(func() { r.tick(at) })
 		for range reads {
@@ -388,6 +498,7 @@ func (r *run) verify() {
 	wg.Wait()
 	// Every acknowledged order and delivery must still be visible.
 	status := map[string]model.OrderStatus{}
+	two := map[string]bool{}
 	after := ""
 	for {
 		path := "/orders?limit=200"
@@ -407,18 +518,58 @@ func (r *run) verify() {
 		}
 		for _, o := range list.Orders {
 			status[o.OrderID], after = o.Status, o.OrderID
+			two[o.OrderID] = o.SecondRestaurantID != nil
 		}
 		if !list.HasMore {
 			break
 		}
 	}
 	rank := map[model.OrderStatus]int{model.Placed: 1, model.Dispatched: 2, model.PickedUp: 3, model.Delivered: 4}
-	missing := 0
-	need := func(id string, least model.OrderStatus) {
-		if rank[status[id]] < rank[least] {
-			missing++
-			log.Printf("order %s is %q, acknowledged as at least %q", id, status[id], least)
+	// An order of a courier that went offline or took a report back may
+	// legitimately be behind what was once acknowledged.
+	returns := map[string]bool{}
+	for _, a := range acks {
+		if (a.req.kind == "offline" || a.req.kind == "undo") && a.status == 200 {
+			returns[strings.TrimSuffix(strings.TrimPrefix(a.req.path, "/couriers/"), "/reports")] = true
 		}
+	}
+	unsure := map[string]bool{}
+	for _, a := range acks {
+		var resp struct {
+			Dispatches []engine.DispatchView `json:"dispatches"`
+		}
+		var report engine.ReportBody
+		// The dispatch of an order a courier reported may never have been
+		// acknowledged: the app may have learnt of it by reading.
+		if courier, ok := strings.CutPrefix(a.req.path, "/couriers/"); ok &&
+			json.Unmarshal([]byte(a.req.body), &report) == nil {
+			unsure[report.OrderID] = unsure[report.OrderID] || returns[strings.TrimSuffix(courier, "/reports")]
+		}
+		if json.Unmarshal([]byte(a.body), &resp) == nil {
+			for _, d := range resp.Dispatches {
+				unsure[d.OrderID] = unsure[d.OrderID] || returns[d.CourierID]
+			}
+		}
+	}
+	missing, checked := 0, 0
+	need := func(id string, least model.OrderStatus) {
+		got := status[id]
+		switch {
+		case got == "":
+		case unsure[id]:
+			return
+		case least == model.Cancelled || got == model.Cancelled:
+			// Only a placed order can be cancelled, and it stays so.
+			if got == model.Cancelled && (least == model.Cancelled || least == model.Placed) {
+				checked++
+				return
+			}
+		case rank[got] >= rank[least]:
+			checked++
+			return
+		}
+		missing++
+		log.Printf("order %s is %q, acknowledged as at least %q", id, got, least)
 	}
 	for _, a := range acks {
 		if a.status != 200 && a.status != 201 {
@@ -429,6 +580,9 @@ func (r *run) verify() {
 			Dispatches []engine.DispatchView `json:"dispatches"`
 		}
 		var sent engine.ReportBody
+		if a.req.kind == "export" {
+			continue
+		}
 		if err := json.Unmarshal([]byte(a.body), &resp); err != nil {
 			log.Fatal(err)
 		}
@@ -442,11 +596,16 @@ func (r *run) verify() {
 			if err := json.Unmarshal([]byte(a.req.body), &sent); err != nil {
 				log.Fatal(err)
 			}
-			need(sent.OrderID, model.OrderStatus(sent.Event))
+			least := model.OrderStatus(sent.Event)
+			// One of two pickups leaves an order dispatched.
+			if two[sent.OrderID] && least != model.Delivered || sent.Event == engine.EventSecondPickedUp {
+				least = model.Dispatched
+			}
+			need(sent.OrderID, least)
 		}
 	}
-	fmt.Printf("verified after restart: %d acknowledged writes replayed, %d differed, %d states lost, %d orders on record\n",
-		len(acks), wrong.Load(), missing, len(status))
+	fmt.Printf("verified after restart: %d acknowledged writes replayed, %d differed, %d states checked, %d lost, "+
+		"%d orders on record\n", len(acks), wrong.Load(), checked, missing, len(status))
 	if wrong.Load() > 0 || missing > 0 {
 		log.Fatal("DURABILITY CHECK FAILED")
 	}
@@ -514,10 +673,16 @@ func main() {
 	scheduled := flag.Float64("scheduled", -1, "share of scheduled orders instead of the scenario's")
 	late := flag.Float64("late", -1, "share of late reports instead of the scenario's")
 	storm := flag.Int("storm", 0, "ticks to send together at four moments of the day")
+	two := flag.Float64("two", -1, "share of two-restaurant orders instead of the scenario's")
+	cancels := flag.Float64("cancels", -1, "share of orders cancelled instead of the scenario's")
+	offline := flag.Float64("offline", -1, "share of couriers going offline instead of the scenario's")
+	undo := flag.Float64("undo", -1, "share of stops taken back instead of the scenario's")
+	exports := flag.Int("exports", 0, "exports in flight with every window")
 	flag.Parse()
 
 	var scenario sim.Scenario
 	all := append(append(sim.Scenarios(), sim.Holdout()...), append(sim.Conditions(), sim.Unseen()...)...)
+	all = append(all, append(sim.Disruptions(), sim.DisruptionsUnseen()...)...)
 	for _, s := range all {
 		if s.Name == *name {
 			scenario = s
@@ -538,6 +703,12 @@ func main() {
 	if *late >= 0 {
 		scenario.Late = *late
 	}
+	for value, field := range map[*float64]*float64{two: &scenario.Two, cancels: &scenario.Cancels,
+		offline: &scenario.Offline, undo: &scenario.Undo} {
+		if *value >= 0 {
+			*field = *value
+		}
+	}
 	c := &client{
 		base:  *base,
 		http:  &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 200}},
@@ -547,6 +718,8 @@ func main() {
 	r := &run{
 		c: c, day: scenario.Generate(*seed), counts: map[int]int{},
 		drops: map[string]model.Location{}, pickups: map[string]model.Location{}, ready: map[string]int64{},
+		seconds: map[string]model.Location{}, later: map[string]int64{},
+		undo: scenario.Undo, exports: *exports,
 	}
 	table, err := model.NewTraffic(r.day.Reset.Traffic)
 	if err != nil {
