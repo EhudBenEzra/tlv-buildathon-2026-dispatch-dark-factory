@@ -17,6 +17,10 @@ func TestRelabelledDocumentsAreRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stage3, err := os.ReadFile("testdata/stage3-export.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	empty := newService(t)
 	reset := newService(t)
 	reset.reset(world)
@@ -39,10 +43,13 @@ func TestRelabelledDocumentsAreRefused(t *testing.T) {
 		}
 		return out
 	}
-	bad := []string{relabel(string(stage1), "2", "3"), relabel(string(stage1), "2", "4"), relabel(string(stage1), "2", "1"),
-		relabel(string(stage2), "3", "2"), relabel(string(stage2), "3", "4")}
+	bad := []string{relabel(string(stage1), "2", "3"), relabel(string(stage1), "2", "4"), relabel(string(stage1), "2", "5"),
+		relabel(string(stage1), "2", "1"), relabel(string(stage2), "3", "2"), relabel(string(stage2), "3", "4"),
+		relabel(string(stage2), "3", "5"), relabel(string(stage3), "4", "2"), relabel(string(stage3), "4", "3"),
+		relabel(string(stage3), "4", "5")}
 	for _, document := range own {
-		bad = append(bad, relabel(document, "4", "3"), relabel(document, "4", "2"), relabel(document, "4", "5"))
+		bad = append(bad, relabel(document, "5", "4"), relabel(document, "5", "3"), relabel(document, "5", "2"),
+			relabel(document, "5", "6"))
 	}
 	for _, document := range bad {
 		expect(t, target.do("POST", "/_test/import", "", "", document), 422, "validation_failed")
@@ -50,8 +57,8 @@ func TestRelabelledDocumentsAreRefused(t *testing.T) {
 	if after := target.snapshotReads(); after != before {
 		t.Fatal("a refused import changed the state")
 	}
-	// The genuine documents of all three services import.
-	for _, document := range append(own, string(stage1), string(stage2)) {
+	// The genuine documents of all four services import.
+	for _, document := range append(own, string(stage1), string(stage2), string(stage3)) {
 		if r := target.do("POST", "/_test/import", "", "", document); r.status != 204 {
 			t.Fatalf("%d %s", r.status, r.raw)
 		}

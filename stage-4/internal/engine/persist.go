@@ -18,9 +18,12 @@ const (
 // Replaying records on top of a snapshot needs no business logic, so a restart
 // cannot decide anything differently from the original execution.
 type record struct {
-	At       int64               `json:"at"`
-	Orders   []orderChange       `json:"orders,omitempty"`
-	Couriers []courierChange     `json:"couriers,omitempty"`
+	At       int64           `json:"at"`
+	Orders   []orderChange   `json:"orders,omitempty"`
+	Couriers []courierChange `json:"couriers,omitempty"`
+	// Struck names the orders whose ledger entries were removed; Ledger holds
+	// the entries added.
+	Struck   []string            `json:"struck,omitempty"`
 	Ledger   []model.LedgerEntry `json:"ledger,omitempty"`
 	Queues   []queueChange       `json:"queues,omitempty"`
 	Sample   *model.Sample       `json:"sample,omitempty"`
@@ -28,6 +31,7 @@ type record struct {
 	Pressure int64               `json:"pressure,omitempty"`
 	Sharing  int64               `json:"sharing,omitempty"`
 	Lag      int64               `json:"lag,omitempty"`
+	Cancels  int64               `json:"cancels,omitempty"`
 	Reply    *idemRecord         `json:"reply"`
 }
 
@@ -92,6 +96,13 @@ func (r *replayer) apply(rec *record) error {
 		}
 		s.Couriers[c.Index] = c.Courier
 	}
+	for _, id := range rec.Struck {
+		at := slices.IndexFunc(s.Ledger, func(e model.LedgerEntry) bool { return e.OrderID == id })
+		if at < 0 {
+			return errors.New("a struck ledger entry is missing")
+		}
+		s.Ledger = slices.Delete(s.Ledger, at, at+1)
+	}
 	s.Ledger = append(s.Ledger, rec.Ledger...)
 	for _, c := range rec.Queues {
 		if c.Courier < 0 || c.Courier >= len(s.Couriers) {
@@ -109,6 +120,7 @@ func (r *replayer) apply(rec *record) error {
 	s.Plan.Stats.Pressure = rec.Pressure
 	s.Plan.Stats.Sharing = rec.Sharing
 	s.Plan.Stats.Lag = rec.Lag
+	s.Plan.Stats.Cancels = rec.Cancels
 	if rec.Reply != nil {
 		s.Replies = append(s.Replies, rec.Reply)
 	}
@@ -119,7 +131,8 @@ func (r *replayer) apply(rec *record) error {
 type changes struct {
 	orders   []int
 	couriers []int
-	ledger   int // ledger length before the request
+	ledger   int      // entries that were in the ledger before the request and still are
+	struck   []string // orders whose entries were removed from it
 	samples  int64
 }
 

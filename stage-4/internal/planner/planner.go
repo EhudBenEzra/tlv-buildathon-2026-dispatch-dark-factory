@@ -61,12 +61,21 @@ type Params struct {
 
 	Lead int64 // seconds a courier leaves ahead of the last on-time moment
 
+	// Once customers cancel, an order left undispatched may be lost to that.
+	// From the share of offers given by Fickle on, a courier with room is given
+	// the orders of its plan that are ready within Secure seconds, so that they
+	// can no longer be cancelled.
+	Fickle float64
+	Secure int64
+
 	Early   int64   // seconds a courier sets out for a scheduled order before it must
 	Horizon int64   // how far apart in ready time two orders still compete for a plan
 	MaxPlan int     // orders a plan may hold in all, however far apart
 	Future  float64 // share of the price of time charged to orders scheduled beyond the horizon
 
 	LagWeight float64 // share of the usual report delay assumed after every stop
+
+	Apart int // most stops a plan puts between the two pickups of an order
 
 	Overrun  int64 // how long after its shift a courier may set out for a pickup
 	Handover int64 // how long before its end a courier is given what its plan holds
@@ -102,11 +111,14 @@ func Default() Params {
 		EndWeight:    1.0,
 		EndNearest:   12,
 		Lead:         400,
+		Fickle:       0.01,
+		Secure:       1800,
 		Early:        420,
 		Horizon:      1800,
 		MaxPlan:      40,
 		Future:       0.5,
 		LagWeight:    1.2,
+		Apart:        4,
 		Overrun:      1800,
 		Handover:     90,
 		TickWork:     120_000,
@@ -186,20 +198,38 @@ type walk struct {
 	// shift, 0 before it does. late counts the orders it then sets out for, which
 	// must be handed over before the shift ends.
 	atEnd, late int
+	// half holds, one up, the undispatched orders from two restaurants of which
+	// the walk has made one pickup. Each takes a seat, so there are never more.
+	half [model.MaxCapacity]int32
+}
+
+// between reports whether the walk has made one pickup of the order and not the
+// other.
+func (w *walk) between(order int) bool { return slices.Contains(w.half[:], int32(order+1)) }
+
+// mark notes the first pickup of an order from two restaurants, or its second.
+func (w *walk) mark(order int, first bool) {
+	from, to := int32(order+1), int32(0)
+	if first {
+		from, to = 0, int32(order+1)
+	}
+	if i := slices.Index(w.half[:], from); i >= 0 {
+		w.half[i] = to
+	}
 }
 
 // travel is the time of a trip started at time at.
 func (p *Planner) travel(a, b model.Location, at int64) int64 { return p.w.Traffic.Travel(a, b, at) }
 
-// setOut is when a courier free at time t at a place leaves for the pickup of a
+// setOut is when a courier free at time t at a place leaves for a pickup of a
 // scheduled order: no earlier than needed to be there as the food is ready.
-func (p *Planner) setOut(t int64, from model.Location, o *model.Order) int64 {
-	leave := o.ReadyAt - p.travel(from, o.Pickup, t) - p.p.Early
+func (p *Planner) setOut(t int64, from, to model.Location, ready int64) int64 {
+	leave := ready - p.travel(from, to, t) - p.p.Early
 	if leave <= t {
 		return t
 	}
 	// The traffic may differ by then.
-	return max(t, o.ReadyAt-p.travel(from, o.Pickup, leave)-p.p.Early)
+	return max(t, ready-p.travel(from, to, leave)-p.p.Early)
 }
 
 // step moves a courier on to the next stop. It reports false if the stop breaks a
@@ -211,32 +241,41 @@ func (p *Planner) step(c *courierPlan, w *walk, s model.Stop) bool {
 	p.steps++
 	o := &p.w.Orders[s.Order]
 	optional := o.Status == model.Placed
-	place := o.Location(s.Pickup)
+	place := o.Place(s)
+	// An order not yet dispatched takes a seat from its first pickup on.
+	takes := optional && s.Pickup && !(o.HasSecond() && w.between(s.Order))
 	depart := w.t
-	if optional && s.Pickup && o.Scheduled {
-		depart = p.setOut(w.t, w.pos, o)
+	if takes && o.Scheduled {
+		depart = p.setOut(w.t, w.pos, place, o.Ready(s))
 	}
 	if depart >= c.end && w.atEnd == 0 {
 		w.atEnd = w.load + 1
 	}
 	if optional && s.Pickup {
-		if depart > o.PromisedBy || w.load >= c.capacity {
+		if depart > o.PromisedBy || takes && w.load >= c.capacity {
 			return false
 		}
 		if depart >= c.end {
 			// Only an order handed over before the end can still be set out for.
-			if c.over || depart >= c.end+p.p.Overrun || w.atEnd+w.late > c.capacity {
+			if c.over || depart >= c.end+p.p.Overrun || takes && w.atEnd+w.late > c.capacity {
 				return false
 			}
-			w.late++
+			if takes {
+				w.late++
+			}
 		}
-		w.load++
+		if takes {
+			w.load++
+		}
+		if o.HasSecond() {
+			w.mark(s.Order, takes)
+		}
 	}
 	drive := p.travel(w.pos, place, depart)
 	arrive := max(depart+drive, p.now)
 	leave := arrive
 	if s.Pickup {
-		leave = max(arrive, o.ReadyAt)
+		leave = max(arrive, o.Ready(s))
 	} else {
 		if optional && arrive > o.PromisedBy+model.LateWindow {
 			return false
@@ -343,13 +382,35 @@ func (p *Planner) remoteness(l model.Location) float64 {
 }
 
 // placement is where an undispatched order would go in a courier's plan, and what
-// that adds to it.
+// that adds to it. Positions are those of the present plan the stops go in front
+// of. second is -1 for an order from one restaurant; swapped puts the pickup at
+// the second restaurant first.
 type placement struct {
-	courier         int
-	pickup, dropoff int // positions in the present plan the stops go in front of
-	delta, gained   float64
-	score, value    float64
-	cost            float64
+	courier                 int
+	pickup, second, dropoff int
+	swapped                 bool
+	delta, gained           float64
+	score, value            float64
+	cost                    float64
+}
+
+// pickups are the pickup stops of an order from two restaurants, in a sequence.
+func pickups(order int, swapped bool) (model.Stop, model.Stop) {
+	if swapped {
+		return model.SecondPickupStop(order), model.PickupStop(order)
+	}
+	return model.PickupStop(order), model.SecondPickupStop(order)
+}
+
+// search is one order being tried in one courier's plan.
+type search struct {
+	c       *courierPlan
+	order   int
+	o       *model.Order
+	fastest int64
+	latest  int64 // the courier must leave its last pickup by then
+	end     walk
+	best    *placement
 }
 
 // placeIn improves best with any placement of order oi, which is not dispatched,
@@ -360,24 +421,27 @@ func (p *Planner) placeIn(ci, oi int, best *placement) {
 	if c.over || c.at > o.PromisedBy || c.at >= c.end+p.p.Overrun || p.crowded(c, o) {
 		return
 	}
-	// No later than this must the courier leave the restaurant, however light
-	// the traffic.
-	fastest := p.w.Traffic.Fastest()
-	latest := o.PromisedBy - fastest*model.Blocks(o.Pickup, o.Dropoff) + model.LateWindow
-	if c.at+fastest*model.Blocks(c.from, o.Pickup) > latest {
+	// The trips are bounded from below as if traffic were at its lightest.
+	s := search{c: c, order: oi, o: o, fastest: p.w.Traffic.Fastest(), latest: o.PromisedBy + model.LateWindow, best: best}
+	if !o.HasSecond() {
+		s.latest -= s.fastest * model.Blocks(o.Pickup, o.Dropoff)
+		if c.at+s.fastest*model.Blocks(c.from, o.Pickup) > s.latest {
+			return
+		}
+	} else if c.at+s.fastest*model.Blocks(c.from, o.Dropoff) > s.latest {
 		return
 	}
 	n := len(c.seq)
 	// prefix[k] is the courier just before stop k of its present plan.
 	p.prefix = append(p.prefix[:0], c.start())
-	for _, s := range c.seq {
+	for _, stop := range c.seq {
 		w := p.prefix[len(p.prefix)-1]
-		if !p.step(c, &w, s) {
+		if !p.step(c, &w, stop) {
 			return
 		}
 		p.prefix = append(p.prefix, w)
 	}
-	end := p.prefix[n]
+	s.end = p.prefix[n]
 	for i := c.lock; i <= n; i++ {
 		w := p.prefix[i]
 		if w.t > o.PromisedBy || w.t >= c.end+p.p.Overrun {
@@ -386,28 +450,53 @@ func (p *Planner) placeIn(ci, oi int, best *placement) {
 		if o.Scheduled && i < n && p.prefix[i+1].t < o.ReadyAt-p.p.Horizon {
 			continue // the courier is done with the next stop long before
 		}
-		if !p.step(c, &w, model.Stop{Order: oi, Pickup: true}) {
+		if !o.HasSecond() {
+			if p.step(c, &w, model.PickupStop(oi)) && w.t <= s.latest {
+				p.dropIn(&s, w, i, placement{courier: ci, pickup: i, second: -1})
+			}
 			continue
 		}
-		if w.t > latest {
-			continue
-		}
-		for j := i; ; j++ {
-			d := w
-			if p.step(c, &d, model.Stop{Order: oi}) && p.rest(c, &d, j, &end) {
-				score, cost := p.finish(c, &d)
-				if delta := score - c.score; delta > best.delta {
-					*best = placement{ci, i, j, delta, d.value - c.value, score, d.value, cost}
+		for _, swapped := range [2]bool{false, true} {
+			a, b := pickups(oi, swapped)
+			first := w
+			if !p.step(c, &first, a) {
+				continue
+			}
+			// The other pickup follows at once, or a few stops later.
+			for k := i; ; k++ {
+				both := first
+				if p.step(c, &both, b) && both.t <= s.latest {
+					p.dropIn(&s, both, k, placement{courier: ci, pickup: i, second: k, swapped: swapped})
+				}
+				if k == n || k-i >= p.p.Apart || !p.step(c, &first, c.seq[k]) || first.t > s.latest {
+					break
 				}
 			}
-			// Carry the order past the next stop of the plan.
-			if j == n || !p.step(c, &w, c.seq[j]) {
-				break
+		}
+	}
+}
+
+// dropIn tries the drop-off in front of every stop from position from on, w being
+// the courier just after the pickups.
+func (p *Planner) dropIn(s *search, w walk, from int, at placement) {
+	c, n := s.c, len(s.c.seq)
+	for j := from; ; j++ {
+		d := w
+		if p.step(c, &d, model.DropoffStop(s.order)) && p.rest(c, &d, j, &s.end) {
+			score, cost := p.finish(c, &d)
+			if delta := score - c.score; delta > s.best.delta {
+				at.dropoff, at.delta, at.gained = j, delta, d.value-c.value
+				at.score, at.value, at.cost = score, d.value, cost
+				*s.best = at
 			}
-			// Not even straight from here would the order arrive in time.
-			if w.t+fastest*model.Blocks(w.pos, o.Dropoff) > o.PromisedBy+model.LateWindow {
-				break
-			}
+		}
+		// Carry the order past the next stop of the plan.
+		if j == n || !p.step(c, &w, c.seq[j]) {
+			break
+		}
+		// Not even straight from here would the order arrive in time.
+		if w.t+s.fastest*model.Blocks(w.pos, s.o.Dropoff) > s.o.PromisedBy+model.LateWindow {
+			break
 		}
 	}
 }
@@ -425,7 +514,7 @@ func (p *Planner) crowded(c *courierPlan, o *model.Order) bool {
 	near := 0
 	for _, s := range c.seq {
 		x := &p.w.Orders[s.Order]
-		if !s.Pickup || x.Status != model.Placed {
+		if s.Pickup || x.Status != model.Placed {
 			continue
 		}
 		if gap := x.ReadyAt - o.ReadyAt; gap <= p.p.Horizon && gap >= -p.p.Horizon {
@@ -442,7 +531,8 @@ func (p *Planner) rest(c *courierPlan, w *walk, j int, end *walk) bool {
 		if !p.step(c, w, c.seq[m]) {
 			return false
 		}
-		if was := &p.prefix[m+1]; w.t == was.t && w.load == was.load && w.atEnd == was.atEnd && w.late == was.late {
+		if was := &p.prefix[m+1]; w.t == was.t && w.load == was.load && w.atEnd == was.atEnd && w.late == was.late &&
+			w.half == was.half {
 			w.value += end.value - was.value
 			w.cost += end.cost - was.cost
 			w.t, w.pos = end.t, end.pos
@@ -464,8 +554,14 @@ func (p *Planner) bestPlacement(oi int, floor float64) (placement, bool) {
 
 func (p *Planner) insert(oi int, at placement) {
 	c := &p.couriers[at.courier]
-	c.seq = slices.Insert(c.seq, at.dropoff, model.Stop{Order: oi})
-	c.seq = slices.Insert(c.seq, at.pickup, model.Stop{Order: oi, Pickup: true})
+	c.seq = slices.Insert(c.seq, at.dropoff, model.DropoffStop(oi))
+	if at.second < 0 {
+		c.seq = slices.Insert(c.seq, at.pickup, model.PickupStop(oi))
+	} else {
+		a, b := pickups(oi, at.swapped)
+		c.seq = slices.Insert(c.seq, at.second, b)
+		c.seq = slices.Insert(c.seq, at.pickup, a)
+	}
 	p.count(c, oi, 1)
 	c.score, c.value, c.cost = at.score, at.value, at.cost
 }
@@ -510,11 +606,13 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 		*c = courierPlan{
 			at: now, from: courier.Location, capacity: courier.Capacity,
 			held: len(courier.Held), seq: c.seq[:0],
-			end: noEnd, onShift: courier.OnShift(now),
+			end: noEnd, onShift: courier.Dispatchable(now),
 		}
 		if s := courier.Shift; s != nil {
 			c.at, c.end, c.over = max(now, s.Start), s.End, now >= s.End
 		}
+		// A courier that has gone offline can be given nothing more either.
+		c.over = c.over || courier.Offline
 		if len(courier.Route) > 0 && i != reporter {
 			c.at, c.lock = courier.LeftAt, 1
 		}
@@ -548,7 +646,7 @@ func (p *Planner) load(w *model.World, now int64, reporter int) {
 // working reports whether a courier is on shift now or will be soon, and so
 // takes part in meeting the present demand.
 func (p *Planner) working(c *model.Courier, now int64) bool {
-	return c.Shift == nil || c.Shift.End > now && c.Shift.Start <= now+p.p.Window
+	return !c.Offline && (c.Shift == nil || c.Shift.End > now && c.Shift.Start <= now+p.p.Window)
 }
 
 // merge builds the working plan of a courier: the stored plan, with the stops of
@@ -582,27 +680,39 @@ func (p *Planner) merge(c *courierPlan, i int) {
 }
 
 // dropImpossible removes undispatched orders that the courier could no longer take
-// as planned, and plans that are not a pickup followed by a drop-off.
+// as planned, and those whose stops are not each pickup once and then a drop-off.
 func (p *Planner) dropImpossible(c *courierPlan) {
-	// How far each undispatched order is through "a pickup, then a drop-off".
-	const picked, whole, broken = 1, 2, 3
+	// The stops of each undispatched order seen so far, one bit apiece.
+	const first, second, dropoff, broken = 1, 2, 4, 8
+	needed := func(o *model.Order) uint8 {
+		if o.HasSecond() {
+			return first | second
+		}
+		return first
+	}
 	for _, s := range c.seq {
-		if p.w.Orders[s.Order].Status != model.Placed {
+		o := &p.w.Orders[s.Order]
+		if o.Status != model.Placed {
 			continue
 		}
-		switch seen := p.marks[s.Order]; {
-		case s.Pickup && seen == 0:
-			p.marks[s.Order] = picked
-		case !s.Pickup && seen == picked:
-			p.marks[s.Order] = whole
-		default:
-			p.marks[s.Order] = broken
+		bit := uint8(dropoff)
+		switch {
+		case s.Second:
+			bit = second
+		case s.Pickup:
+			bit = first
 		}
+		seen := p.marks[s.Order]
+		if seen&(bit|dropoff) != 0 || bit == dropoff && seen != needed(o) || bit == second && !o.HasSecond() {
+			bit |= broken
+		}
+		p.marks[s.Order] = seen | bit
 	}
-	// A courier whose shift has ended can be given nothing more.
+	// A courier that can be given nothing more keeps no undispatched order.
 	p.trial = p.trial[:0]
 	for _, s := range c.seq {
-		if p.w.Orders[s.Order].Status != model.Placed || !c.over && p.marks[s.Order] == whole {
+		o := &p.w.Orders[s.Order]
+		if o.Status != model.Placed || !c.over && p.marks[s.Order] == needed(o)|dropoff {
 			p.trial = append(p.trial, s)
 		}
 	}
@@ -626,7 +736,7 @@ func (p *Planner) dropImpossible(c *courierPlan) {
 	}
 	c.planned, c.timed = 0, 0
 	for _, s := range c.seq {
-		if s.Pickup && p.w.Orders[s.Order].Status == model.Placed {
+		if !s.Pickup && p.w.Orders[s.Order].Status == model.Placed {
 			p.count(c, s.Order, 1)
 		}
 	}
@@ -651,7 +761,7 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 	if stats.Sharing == 0 {
 		stats.Sharing = int64(p.p.InitSharing / millionth)
 	}
-	work := w.Traffic.Travel(o.Pickup, o.Dropoff, o.ReadyAt) + stats.Deadhead
+	work := carrying(w, o) + stats.Deadhead
 	stats.Add(model.Sample{At: now, Price: o.Price, Work: work})
 	stats.Pressure = int64(p.marketPrice(w, now) / millionth)
 
@@ -676,6 +786,29 @@ func (p *Planner) Admit(w *model.World, now int64, idx int) bool {
 	p.insert(idx, best)
 	p.commit()
 	return true
+}
+
+// carrying is the time the trips with the order on board will take: from the
+// restaurant, past the second one if there is one, to the customer.
+func carrying(w *model.World, o *model.Order) int64 {
+	if !o.HasSecond() {
+		return w.Traffic.Travel(o.Pickup, o.Dropoff, o.ReadyAt)
+	}
+	ready := max(o.ReadyAt, o.SecondReadyAt)
+	return w.Traffic.Travel(o.Pickup, o.Second, ready) + w.Traffic.Travel(o.Second, o.Dropoff, ready)
+}
+
+// Revise implements model.Policy. Orders that are cancelled leave the plans, and
+// orders a courier gave back are taken out of its plan, to be placed afresh.
+func (p *Planner) Revise(w *model.World, _ int64, change model.Change) {
+	if change.Cancelled != model.NoIndex {
+		w.Plan.Stats.Cancels++
+	}
+	for ci, queue := range w.Plan.Queues {
+		w.Plan.Queues[ci] = slices.DeleteFunc(queue, func(s model.Stop) bool {
+			return s.Order == change.Cancelled || ci == change.Courier && slices.Contains(change.Returned, s.Order)
+		})
+	}
 }
 
 type rated struct {

@@ -183,7 +183,7 @@ func (e *Engine) ListOrders(token string, q url.Values, badQuery *Error) Respons
 				return nil, Invalid("status must be given once")
 			}
 			switch s := model.OrderStatus(values[0]); s {
-			case model.Placed, model.Dispatched, model.PickedUp, model.Delivered:
+			case model.Placed, model.Dispatched, model.PickedUp, model.Delivered, model.Cancelled:
 				status = s
 			default:
 				return nil, Invalid("unknown status")
@@ -259,6 +259,7 @@ func (e *Engine) Ledger(token string, q url.Values, badQuery *Error) Response {
 type SummaryView struct {
 	At              int64 `json:"at"`
 	Accepted        int   `json:"accepted"`
+	Cancelled       int   `json:"cancelled"`
 	Delivered       int   `json:"delivered"`
 	Value           int64 `json:"value"`
 	RestaurantTotal int64 `json:"restaurant_total"`
@@ -273,6 +274,9 @@ func (st *state) summary(t int64) SummaryView {
 	// Orders are in the order they were placed.
 	for i := 0; i < len(orders) && orders[i].PlacedAt <= t; i++ {
 		v.Accepted++
+		if orders[i].CancelledBy(t) {
+			v.Cancelled++
+		}
 		if value, ok := orders[i].Value(t); ok {
 			v.Value += value
 		}
@@ -284,7 +288,7 @@ func (st *state) summary(t int64) SummaryView {
 			continue
 		}
 		v.Delivered++
-		v.RestaurantTotal += entry.Restaurant
+		v.RestaurantTotal += entry.Restaurant + entry.SecondRestaurant
 		v.CourierTotal += entry.Courier
 		v.PlatformTotal += entry.Platform
 	}

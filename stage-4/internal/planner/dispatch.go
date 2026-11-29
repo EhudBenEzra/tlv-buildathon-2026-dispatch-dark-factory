@@ -19,7 +19,7 @@ const (
 // Dispatch implements model.Policy.
 func (p *Planner) Dispatch(w *model.World, now int64, trigger model.Trigger, reporter int) model.Decision {
 	w.Plan.Stats.Pressure = int64(p.marketPrice(w, now) / millionth)
-	if trigger == model.OnReport && reporter != model.NoIndex {
+	if trigger == model.OnReport && reporter != model.NoIndex && w.Couriers[reporter].Last != nil {
 		// A report accepted after the day has moved on waited that long.
 		lag := min(max(now-w.Couriers[reporter].ReportedAt, 0), maxLag)
 		w.Plan.Stats.Lag = (w.Plan.Stats.Lag*63 + lag*lagUnit) / 64
@@ -108,7 +108,7 @@ func (p *Planner) relocate() {
 		}
 		var orders []int
 		for _, s := range c.seq {
-			if s.Pickup && p.w.Orders[s.Order].Status == model.Placed {
+			if s.Pickup && p.w.Orders[s.Order].Status == model.Placed && !slices.Contains(orders, s.Order) {
 				orders = append(orders, s.Order)
 			}
 		}
@@ -177,8 +177,14 @@ func (p *Planner) resequence(ci int) {
 
 // moveHeld re-places the remaining stops of an order the courier holds.
 func (p *Planner) moveHeld(c *courierPlan, oi int) {
+	var left [3]model.Stop
+	stops := left[:0]
+	for _, s := range c.seq {
+		if s.Order == oi {
+			stops = append(stops, s)
+		}
+	}
 	others := without(slices.Clone(c.seq), oi)
-	pickedUp := p.w.Orders[oi].Status == model.PickedUp
 	var best []model.Stop
 	bestScore, bestValue, bestCost := c.score+epsilon, 0.0, 0.0
 	try := func() {
@@ -187,17 +193,36 @@ func (p *Planner) moveHeld(c *courierPlan, oi int) {
 			bestScore, bestValue, bestCost = score, value, cost
 		}
 	}
+	// with puts the stops in front of the given positions of the other stops.
+	with := func(stops []model.Stop, at ...int) {
+		p.trial = p.trial[:0]
+		from := 0
+		for k, s := range stops {
+			p.trial = append(append(p.trial, others[from:at[k]]...), s)
+			from = at[k]
+		}
+		p.trial = append(p.trial, others[from:]...)
+		try()
+	}
 	n := len(others)
 	for i := c.lock; i <= min(n, reach); i++ {
-		if pickedUp {
-			p.trial = append(append(append(p.trial[:0], others[:i]...), model.Stop{Order: oi}), others[i:]...)
-			try()
-			continue
-		}
-		for j := i; j <= min(n, i+reach); j++ {
-			p.trial = append(append(p.trial[:0], others[:i]...), model.Stop{Order: oi, Pickup: true})
-			p.trial = append(append(append(p.trial, others[i:j]...), model.Stop{Order: oi}), others[j:]...)
-			try()
+		switch len(stops) {
+		case 1:
+			with(stops, i)
+		case 2:
+			for j := i; j <= min(n, i+reach); j++ {
+				with(stops, i, j)
+			}
+		case 3:
+			// Both pickups are still to be made, in either sequence.
+			a, b := stops[0], stops[1]
+			for _, pair := range [2][3]model.Stop{{a, b, stops[2]}, {b, a, stops[2]}} {
+				for k := i; k <= min(n, i+p.p.Apart); k++ {
+					for j := k; j <= min(n, k+reach); j++ {
+						with(pair[:], i, k, j)
+					}
+				}
+			}
 		}
 	}
 	if best != nil {
@@ -219,11 +244,15 @@ func (d *departures) send(ci, oi int) {
 	courier := &p.w.Couriers[ci]
 	if len(courier.Held)+d.got[ci] == 0 {
 		o := &p.w.Orders[oi]
-		drive := p.travel(courier.Location, o.Pickup, p.now)
-		empty := drive + max(0, o.ReadyAt-p.now-drive)
+		first := model.PickupStop(oi)
+		if k := slices.IndexFunc(p.couriers[ci].seq, func(s model.Stop) bool { return s.Order == oi }); k >= 0 {
+			first = p.couriers[ci].seq[k]
+		}
+		drive := p.travel(courier.Location, o.Place(first), p.now)
+		empty := drive + max(0, o.Ready(first)-p.now-drive)
 		if o.Scheduled {
 			// Waiting for the chosen time is idle time that other work can use.
-			empty = drive + min(max(0, o.ReadyAt-p.now-drive), p.p.Early)
+			empty = drive + min(max(0, o.Ready(first)-p.now-drive), p.p.Early)
 		}
 		stats := &p.w.Plan.Stats
 		stats.Deadhead = (stats.Deadhead*31 + empty) / 32
@@ -241,7 +270,7 @@ func (d *departures) handOver(ci int) {
 		if c.held+d.got[ci] >= c.capacity {
 			break
 		}
-		if s.Pickup && d.p.w.Orders[s.Order].Status == model.Placed {
+		if _, sent := d.sent[s.Order]; !sent && s.Pickup && d.p.w.Orders[s.Order].Status == model.Placed {
 			d.send(ci, s.Order)
 		}
 	}
@@ -269,7 +298,7 @@ func (p *Planner) depart(reporter int) model.Decision {
 		if o.Status != model.Placed || c.held >= c.capacity {
 			continue
 		}
-		leave := o.ReadyAt - p.travel(c.from, o.Pickup, p.now) // to arrive as it is ready
+		leave := o.Ready(next) - p.travel(c.from, o.Place(next), p.now) // to arrive as it is ready
 		if o.Scheduled && p.now+p.p.Early < leave {
 			continue // nothing is gained by setting out yet
 		}
@@ -279,6 +308,9 @@ func (p *Planner) depart(reporter int) model.Decision {
 			continue
 		}
 		d.send(ci, next.Order)
+	}
+	if p.fickle() {
+		p.secure(d)
 	}
 	p.rushOverdue(d)
 
@@ -298,7 +330,11 @@ func (p *Planner) depart(reporter int) model.Decision {
 		appended := slices.Clone(courier.Route)
 		for _, a := range d.out.Dispatches {
 			if a.Courier == ci {
-				appended = append(appended, model.Stop{Order: a.Order, Pickup: true}, model.Stop{Order: a.Order})
+				appended = append(appended, model.PickupStop(a.Order))
+				if p.w.Orders[a.Order].HasSecond() {
+					appended = append(appended, model.SecondPickupStop(a.Order))
+				}
+				appended = append(appended, model.DropoffStop(a.Order))
 			}
 		}
 		if !slices.Equal(route, appended) || ci == reporter && d.got[ci] > 0 {
@@ -306,6 +342,34 @@ func (p *Planner) depart(reporter int) model.Decision {
 		}
 	}
 	return d.out
+}
+
+// fickle reports whether enough customers have cancelled for it to matter.
+func (p *Planner) fickle() bool {
+	stats := &p.w.Plan.Stats
+	return stats.Cancels > 0 && float64(stats.Cancels) >= p.p.Fickle*float64(stats.Total)
+}
+
+// secure dispatches, to the couriers that are carrying or about to, the orders of
+// their plans that they have room for and will need soon, so that those can no
+// longer be cancelled.
+func (p *Planner) secure(d *departures) {
+	for ci := range p.couriers {
+		c := &p.couriers[ci]
+		if !c.onShift || c.held+d.got[ci] == 0 {
+			continue
+		}
+		for _, s := range c.seq {
+			if c.held+d.got[ci] >= c.capacity {
+				break
+			}
+			o := &p.w.Orders[s.Order]
+			if _, sent := d.sent[s.Order]; !sent && s.Pickup && o.Status == model.Placed &&
+				o.Ready(s)-p.now <= p.p.Secure {
+				d.send(ci, s.Order)
+			}
+		}
+	}
 }
 
 // rushOverdue gives orders past their promised_by to the couriers on shift that
@@ -334,7 +398,7 @@ func (p *Planner) rushOverdue(d *departures) {
 		if _, sent := d.sent[oi]; sent || o.PromisedBy >= p.now {
 			continue
 		}
-		carry := p.travel(o.Pickup, o.Dropoff, p.now)
+		carry := carrying(p.w, o)
 		worth := -float64(carry)
 		if v := model.DeliveredValue(o.Price, o.PromisedBy, p.now+carry); v > 0 {
 			worth = float64(v) / float64(carry+1)
@@ -359,7 +423,8 @@ func (p *Planner) rushOverdue(d *departures) {
 		d.send(best, l.order)
 		// The courier takes this order first; what it still can do follows.
 		c := &p.couriers[best]
-		c.seq = slices.Insert(c.seq, 0, model.Stop{Order: l.order, Pickup: true}, model.Stop{Order: l.order})
+		stops, _ := p.direct(c.from, l.order)
+		c.seq = slices.Insert(c.seq, 0, stops...)
 	}
 }
 
@@ -369,8 +434,7 @@ func (p *Planner) rushOverdue(d *departures) {
 func (p *Planner) urgentScore(ci, oi int) float64 {
 	c := &p.couriers[ci]
 	o := &p.w.Orders[oi]
-	ready := max(p.now+p.travel(c.from, o.Pickup, p.now), o.ReadyAt)
-	end := ready + p.travel(o.Pickup, o.Dropoff, ready)
+	_, end := p.direct(c.from, oi)
 	score := float64(model.DeliveredValue(o.Price, o.PromisedBy, end)) - p.rate*float64(end-p.now)
 	w := walk{t: end, pos: o.Dropoff, load: c.held}
 	var skipped []int
@@ -386,4 +450,31 @@ func (p *Planner) urgentScore(ci, oi int) float64 {
 		}
 	}
 	return score + w.value - c.value
+}
+
+// direct is how a courier setting out now from a place carries an order straight
+// to its customer: the stops, with the pickups in the sequence that gets there
+// soonest, and when it arrives.
+func (p *Planner) direct(from model.Location, oi int) ([]model.Stop, int64) {
+	o := &p.w.Orders[oi]
+	var best []model.Stop
+	var soonest int64
+	for _, swapped := range [2]bool{false, true} {
+		stops := []model.Stop{model.PickupStop(oi)}
+		if o.HasSecond() {
+			a, b := pickups(oi, swapped)
+			stops = []model.Stop{a, b}
+		} else if swapped {
+			break
+		}
+		t, at := p.now, from
+		for _, s := range stops {
+			t, at = max(t+p.travel(at, o.Place(s), t), o.Ready(s)), o.Place(s)
+		}
+		t += p.travel(at, o.Dropoff, t)
+		if best == nil || t < soonest {
+			best, soonest = append(stops, model.DropoffStop(oi)), t
+		}
+	}
+	return best, soonest
 }

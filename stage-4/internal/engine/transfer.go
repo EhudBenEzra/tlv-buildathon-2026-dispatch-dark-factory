@@ -157,10 +157,11 @@ func internalError(what string, err error) Response {
 
 const (
 	exportFormat  = "dispatch.state"
-	exportVersion = 4
+	exportVersion = 5
 	// The documents of the earlier services, imported by upgrading.
 	stage1Version = 2
 	stage2Version = 3
+	stage3Version = 4
 	maxStateBytes = 1 << 30
 )
 
@@ -253,7 +254,7 @@ func (e *Engine) Import(fields map[string]any) Response {
 // versionNumber is the version a document is labelled with, if it is one this
 // service reads.
 func versionNumber(label string) (int, bool) {
-	for _, v := range []int{stage1Version, stage2Version, exportVersion} {
+	for _, v := range []int{stage1Version, stage2Version, stage3Version, exportVersion} {
 		if label == strconv.Itoa(v) {
 			return v, true
 		}
@@ -283,6 +284,7 @@ func decodeExport(fields map[string]any) (*snapshot, error) {
 	}
 	dec := json.NewDecoder(io.LimitReader(zr, maxStateBytes))
 	dec.DisallowUnknownFields()
+	// A document of an earlier stage is upgraded one stage at a time.
 	var snap *snapshot
 	switch version {
 	case stage1Version:
@@ -290,11 +292,16 @@ func decodeExport(fields map[string]any) (*snapshot, error) {
 		var second *stage2Snapshot
 		if err = dec.Decode(&old); err == nil {
 			if second, err = old.upgrade(); err == nil {
-				snap = second.upgrade()
+				snap = second.upgrade().upgrade()
 			}
 		}
 	case stage2Version:
 		var old stage2Snapshot
+		if err = dec.Decode(&old); err == nil {
+			snap = old.upgrade().upgrade()
+		}
+	case stage3Version:
+		var old stage3Snapshot
 		if err = dec.Decode(&old); err == nil {
 			snap = old.upgrade()
 		}

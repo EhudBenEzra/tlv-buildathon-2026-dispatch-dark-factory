@@ -185,6 +185,9 @@ func buildState(s *snapshot) (*state, error) {
 		if len(c.Held) > c.Capacity {
 			return nil, errors.New("courier over capacity")
 		}
+		if r := c.Last; r != nil && !validReport(r, len(w.Orders), len(c.Held)) {
+			return nil, errors.New("invalid report to take back")
+		}
 		for _, idx := range c.Held {
 			if idx < 0 || idx >= len(w.Orders) || held[idx] || w.Orders[idx].Courier != i ||
 				(w.Orders[idx].Status != model.Dispatched && w.Orders[idx].Status != model.PickedUp) {
@@ -207,15 +210,30 @@ func buildState(s *snapshot) (*state, error) {
 		if _, ok := st.restaurants[o.RestaurantID]; !ok {
 			return nil, errors.New("invalid order restaurant")
 		}
-		switch o.Status {
-		case model.Placed:
-			if o.Courier != model.NoIndex {
-				return nil, errors.New("placed order with a courier")
+		if o.HasSecond() {
+			if _, ok := st.restaurants[o.SecondRestaurantID]; !ok || o.SecondRestaurantID == o.RestaurantID ||
+				!validLocation(o.Second) {
+				return nil, errors.New("invalid second restaurant")
 			}
-			w.Pending = append(w.Pending, i)
+		} else if o.SecondPickedUpAt != model.NoTime {
+			return nil, errors.New("a second pickup without a second restaurant")
+		}
+		for _, s := range o.Past {
+			if s.Courier < 0 || s.Courier >= len(w.Couriers) || s.From < 0 || s.To < s.From {
+				return nil, errors.New("invalid order history")
+			}
+		}
+		switch o.Status {
+		case model.Placed, model.Cancelled:
+			if o.Courier != model.NoIndex || o.PickedUpAt != model.NoTime || o.SecondPickedUpAt != model.NoTime {
+				return nil, errors.New("an order nobody holds with a courier or a pickup")
+			}
+			if o.Status == model.Placed {
+				w.Pending = append(w.Pending, i)
+			}
 		case model.Dispatched, model.PickedUp:
-			if !held[i] {
-				return nil, errors.New("active order without its courier")
+			if !held[i] || o.Collected() != (o.Status == model.PickedUp) {
+				return nil, errors.New("active order without its courier or with the wrong status")
 			}
 		case model.Delivered:
 			if o.Courier < 0 || o.Courier >= len(w.Couriers) {
@@ -270,6 +288,18 @@ func buildState(s *snapshot) (*state, error) {
 	return st, nil
 }
 
+// validReport reports whether what an undo would take back points at orders
+// that exist.
+func validReport(r *model.Report, orders, held int) bool {
+	for _, share := range r.Pay {
+		if share.Order < 0 || share.Order >= orders {
+			return false
+		}
+	}
+	return r.Stop.Order >= 0 && r.Stop.Order < orders && validLocation(r.From) &&
+		r.Held >= 0 && r.Held <= held && r.Place >= 0 && r.Place <= held
+}
+
 func validShift(s *model.Shift) bool {
 	return s == nil || 0 <= s.Start && s.Start < s.End && s.End <= model.MaxTime
 }
@@ -300,7 +330,7 @@ func (st *state) snapshot() *snapshot {
 		Customers:   st.customers, // immutable between resets
 		OpsToken:    st.opsToken,
 		Orders:      append([]model.Order(nil), w.Orders...),
-		Ledger:      st.ledger[:len(st.ledger):len(st.ledger)], // append only
+		Ledger:      st.ledger[:len(st.ledger):len(st.ledger)], // never changed in place
 		At:          st.at,
 		Replies:     st.replyList[:len(st.replyList):len(st.replyList)], // append only
 		Plan:        model.Plan{Queues: queues, Stats: stats},

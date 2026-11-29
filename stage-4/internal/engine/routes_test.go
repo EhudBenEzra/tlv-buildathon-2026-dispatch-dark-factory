@@ -20,6 +20,8 @@ type scripted struct {
 
 func (s *scripted) Admit(*model.World, int64, int) bool { return true }
 
+func (s *scripted) Revise(*model.World, int64, model.Change) {}
+
 func (s *scripted) Dispatch(w *model.World, _ int64, _ model.Trigger, _ int) model.Decision {
 	for len(w.Plan.Queues) < len(w.Couriers) {
 		w.Plan.Queues = append(w.Plan.Queues, nil)

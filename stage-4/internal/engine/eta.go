@@ -16,10 +16,10 @@ func (st *state) eta(order int) int64 {
 	t, from := c.LeftAt, c.Location
 	for _, stop := range c.Route {
 		o := &w.Orders[stop.Order]
-		to := o.Location(stop.Pickup)
+		to := o.Place(stop)
 		made := t + w.Traffic.Travel(from, to, t)
 		if stop.Pickup {
-			made = max(made, o.ReadyAt)
+			made = max(made, o.Ready(stop))
 		}
 		t, from = max(made, st.at), to
 		if stop.Order == order && !stop.Pickup {

@@ -24,8 +24,10 @@ type effects struct {
 // dispatch issues the dispatches and routes of the current request: what the
 // policy chooses, followed by whatever is still needed so that no courier stays
 // idle while an order is undispatched past its promised_by. reporter is the
-// courier whose report this answers, which has not left yet.
-func (e *Engine) dispatch(trigger model.Trigger, reporter int, ch *changes) dispatchResult {
+// courier whose report this answers, if it has not left yet. changed names
+// couriers whose route the request itself altered, which the response carries
+// whether or not anything else happens to them.
+func (e *Engine) dispatch(trigger model.Trigger, reporter int, ch *changes, changed ...int) dispatchResult {
 	st := e.st
 	w := &st.world
 	fx := &effects{
@@ -39,6 +41,9 @@ func (e *Engine) dispatch(trigger model.Trigger, reporter int, ch *changes) disp
 			fx.next[ci] = c.Route[0]
 		}
 	}
+	for _, ci := range changed {
+		fx.changed[ci] = true
+	}
 	decision := e.policy.Dispatch(w, st.at, trigger, reporter)
 	for _, a := range decision.Dispatches {
 		st.assign(a, fx, ch)
@@ -51,20 +56,20 @@ func (e *Engine) dispatch(trigger model.Trigger, reporter int, ch *changes) disp
 	}
 
 	result := dispatchResult{Dispatches: fx.dispatches, Routes: []RouteView{}}
-	changed := make([]int, 0, len(fx.changed))
+	routed := make([]int, 0, len(fx.changed))
 	for ci := range fx.changed {
-		changed = append(changed, ci)
+		routed = append(routed, ci)
 	}
-	slices.Sort(changed)
-	for _, ci := range changed {
+	slices.Sort(routed)
+	for _, ci := range routed {
 		c := &w.Couriers[ci]
 		result.Routes = append(result.Routes, RouteView{c.ID, st.stopViews(c.Route)})
 	}
 	return result
 }
 
-// assign dispatches an order if the courier is on shift and has room, and the
-// order is undispatched. This is the only place a dispatch happens, and it
+// assign dispatches an order if the courier is on shift, not offline, and has
+// room, and the order is undispatched. This is the only place a dispatch happens, and it
 // happens at the highest accepted at, which for a late report is later than the
 // report's own: the shift is judged at that time.
 func (st *state) assign(a model.Assignment, fx *effects, ch *changes) {
@@ -74,7 +79,7 @@ func (st *state) assign(a model.Assignment, fx *effects, ch *changes) {
 	}
 	pos, pending := slices.BinarySearch(w.Pending, a.Order)
 	c := &w.Couriers[a.Courier]
-	if !pending || len(c.Held) >= c.Capacity || !c.OnShift(st.at) {
+	if !pending || len(c.Held) >= c.Capacity || !c.Dispatchable(st.at) {
 		return
 	}
 	o := &w.Orders[a.Order]
@@ -85,7 +90,11 @@ func (st *state) assign(a model.Assignment, fx *effects, ch *changes) {
 		c.LeftAt = st.at
 	}
 	c.Held = append(c.Held, a.Order)
-	c.Route = append(c.Route, model.Stop{Order: a.Order, Pickup: true}, model.Stop{Order: a.Order})
+	c.Route = append(c.Route, model.PickupStop(a.Order))
+	if o.HasSecond() {
+		c.Route = append(c.Route, model.SecondPickupStop(a.Order))
+	}
+	c.Route = append(c.Route, model.DropoffStop(a.Order))
 	w.Pending = slices.Delete(w.Pending, pos, pos+1)
 	// No other courier can still be planning to take the order.
 	taken := func(s model.Stop) bool { return s.Order == a.Order }
@@ -125,8 +134,8 @@ func (st *state) reroute(r model.Route, fx *effects, ch *changes) {
 }
 
 // overdueAssignments pairs every order that is past its promised_by with a
-// courier on shift that holds nothing, nearest first, for as long as such
-// couriers last. A policy normally leaves nothing to do here; this makes the rule
+// courier on shift, not offline, that holds nothing, nearest first, for as long
+// as such couriers last. A policy normally leaves nothing to do here; this makes the rule
 // independent of the policy.
 func (st *state) overdueAssignments() []model.Assignment {
 	w := &st.world
@@ -140,7 +149,7 @@ func (st *state) overdueAssignments() []model.Assignment {
 		best := model.NoIndex
 		var bestDist int64
 		for ci := range w.Couriers {
-			if c := &w.Couriers[ci]; !c.Idle() || !c.OnShift(st.at) || used[ci] {
+			if c := &w.Couriers[ci]; !c.Idle() || !c.Dispatchable(st.at) || used[ci] {
 				continue
 			}
 			d := model.Blocks(w.Couriers[ci].Location, o.Pickup)

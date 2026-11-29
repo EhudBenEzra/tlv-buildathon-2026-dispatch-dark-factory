@@ -71,16 +71,28 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		}
 		return all
 	}
-	// earlier removes from an order what the earlier service did not say of it,
-	// checking that it says nothing there: nothing was scheduled, and only an
-	// order under way has an estimate, which must be the courier apps' own where
-	// the history knows it.
-	earlier := func(o map[string]any, live bool) map[string]any {
+	// added removes from a view the fields the earlier service did not have,
+	// checking that each says that nothing of the kind has happened.
+	added := func(got, old, defaults map[string]any) map[string]any {
+		t.Helper()
+		for field, want := range defaults {
+			if _, had := old[field]; had {
+				continue
+			}
+			if v, ok := got[field]; !ok || v != want {
+				t.Fatalf("%s: %s of %v", when, field, got)
+			}
+			delete(got, field)
+		}
+		return got
+	}
+	orderDefaults := map[string]any{"scheduled_for": nil, "cancelled_at": nil, "second_restaurant_id": nil,
+		"second_ready_at": nil, "second_picked_up_at": nil}
+	// earlier does so for an order; only an order under way has an estimate, which
+	// must be the courier apps' own where the history knows it.
+	earlier := func(o, old map[string]any, live bool) map[string]any {
 		t.Helper()
 		underway := live && (o["status"] == "dispatched" || o["status"] == "picked_up")
-		if v, ok := o["scheduled_for"]; !ok || v != nil {
-			t.Fatalf("%s: scheduled_for of %v", when, o)
-		}
 		if v, ok := o["eta"]; !ok || (v != nil) != underway {
 			t.Fatalf("%s: eta of %v", when, o)
 		}
@@ -88,20 +100,28 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 			(!known || o["eta"] != float64(want)) {
 			t.Fatalf("%s: eta of %v, the courier apps expect %d", when, o, want)
 		}
-		delete(o, "scheduled_for")
-		delete(o, "eta")
-		return o
-	}
-	present := list("/orders?limit=200", "orders")
-	for _, o := range present {
-		earlier(o, true)
+		if _, had := old["eta"]; !had {
+			delete(o, "eta")
+		}
+		return added(o, old, orderDefaults)
 	}
 	if len(h.Orders) > 200 || len(h.Ledger) > 200 {
 		t.Fatal("the fixture needs paging")
 	}
+	present := list("/orders?limit=200", "orders")
+	same("order count", len(present), len(h.Orders))
+	for i, o := range present {
+		earlier(o, h.Orders[i], true)
+	}
 	same("orders", present, h.Orders)
-	same("ledger", list("/ledger?limit=200", "entries"), h.Ledger)
-	same("summary", read("/summary"), h.Summary)
+	ledger := list("/ledger?limit=200", "entries")
+	same("ledger count", len(ledger), len(h.Ledger))
+	for i, e := range ledger {
+		added(e, h.Ledger[i], map[string]any{"second_restaurant_id": nil, "second_restaurant": float64(0)})
+	}
+	same("ledger", ledger, h.Ledger)
+	counted := map[string]any{"cancelled": float64(0)}
+	same("summary", added(read("/summary"), h.Summary, counted), h.Summary)
 	couriers := list("/couriers", "couriers")
 	same("courier count", len(couriers), len(h.Couriers))
 	for i, c := range couriers {
@@ -109,7 +129,10 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		for k, v := range old {
 			same("courier "+k, c[k], v)
 		}
-		same("shift", c["shift"], nil)
+		if _, had := old["shift"]; !had {
+			same("shift", c["shift"], nil)
+		}
+		same("offline", c["offline"], false)
 		if _, later := old["capacity"]; later {
 			continue
 		}
@@ -126,9 +149,10 @@ func (s *service) checkUpgraded(h *stage1History, when string) {
 		same("route", c["route"], route)
 	}
 	for _, m := range h.Moments {
-		same(fmt.Sprintf("summary as of %d", m.At), read(fmt.Sprintf("/summary?as_of=%d", m.At)), m.Summary)
+		same(fmt.Sprintf("summary as of %d", m.At),
+			added(read(fmt.Sprintf("/summary?as_of=%d", m.At)), m.Summary, counted), m.Summary)
 		for _, o := range m.Orders {
-			past := earlier(read(fmt.Sprintf("/orders/%s?as_of=%d", o["order_id"], m.At)), false)
+			past := earlier(read(fmt.Sprintf("/orders/%s?as_of=%d", o["order_id"], m.At)), o, false)
 			same(fmt.Sprintf("order as of %d", m.At), past, o)
 		}
 	}

@@ -26,56 +26,21 @@ type PlaceOrderBody struct {
 	Dropoff      model.Location `json:"dropoff"`
 	Price        int64          `json:"price"`
 	At           int64          `json:"at"`
-	// ScheduledFor is nil when the body names none. It comes last and is left
-	// out then, so that a request reads as it did before there was such a field
-	// and a repeat of an earlier stage's request is recognised.
-	ScheduledFor *int64 `json:"scheduled_for,omitempty"`
-}
-
-// Report events.
-const (
-	EventPickedUp  = "picked_up"
-	EventDelivered = "delivered"
-)
-
-// ReportBody is the body of a courier report.
-type ReportBody struct {
-	Event   string `json:"event"`
-	OrderID string `json:"order_id"`
-	At      int64  `json:"at"`
-}
-
-// TickBody is the body of POST /ticks.
-type TickBody struct {
-	At int64 `json:"at"`
-}
-
-type placeResult struct {
-	Order OrderView `json:"order"`
-	dispatchResult
-}
-
-type reportResult struct {
-	Courier CourierView `json:"courier"`
-	dispatchResult
-}
-
-func (e *Engine) authenticate(token string) (caller, *Error) {
-	if token != "" {
-		if c, ok := e.st.tokens[token]; ok {
-			return c, nil
-		}
-	}
-	return caller{}, errUnauthenticated
+	// The optional fields are nil when the body names none. They come last and
+	// are left out then, so that a request reads as it did before there were
+	// such fields and a repeat of an earlier stage's request is recognised.
+	ScheduledFor       *int64  `json:"scheduled_for,omitempty"`
+	SecondRestaurantID *string `json:"second_restaurant_id,omitempty"`
 }
 
 // command describes one state-changing request for run.
 type command struct {
 	call    Call
 	allowed func(caller) bool
-	invalid *Error        // the body's validation failure, if any
-	check   func() *Error // validation that needs the state
-	body    any           // parsed body, the identity of a repeated request
+	found   func(caller) *Error // the ids in the path, where the caller check does not settle them
+	invalid *Error              // the body's validation failure, if any
+	check   func() *Error       // validation that needs the state
+	body    any                 // parsed body, the identity of a repeated request
 	at      int64
 	// stale decides the stale_time check where the rule differs from the usual
 	// one, an at lower than the highest accepted.
@@ -93,6 +58,15 @@ func (e *Engine) run(cmd command) Response {
 	return resp
 }
 
+func (e *Engine) authenticate(token string) (caller, *Error) {
+	if token != "" {
+		if c, ok := e.st.tokens[token]; ok {
+			return c, nil
+		}
+	}
+	return caller{}, errUnauthenticated
+}
+
 func (e *Engine) locked(cmd command) (Response, uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -108,6 +82,9 @@ func (e *Engine) locked(cmd command) (Response, uint64) {
 	who, err := e.authenticate(cmd.call.Token)
 	if err == nil && !cmd.allowed(who) {
 		err = errForbidden
+	}
+	if err == nil && cmd.found != nil {
+		err = cmd.found(who)
 	}
 	if err == nil {
 		err = cmd.invalid
@@ -171,6 +148,11 @@ func validKey(keys []string) bool {
 	return n >= 1 && n <= maxKeyLength
 }
 
+type placeResult struct {
+	Order OrderView `json:"order"`
+	dispatchResult
+}
+
 // PlaceOrder handles POST /orders. invalid is the validation failure of the body,
 // in which case body is ignored.
 func (e *Engine) PlaceOrder(call Call, body PlaceOrderBody, invalid *Error) Response {
@@ -186,6 +168,11 @@ func (e *Engine) PlaceOrder(call Call, body PlaceOrderBody, invalid *Error) Resp
 			if s := body.ScheduledFor; s != nil && *s < body.At+e.st.world.Restaurants[i].PrepSeconds {
 				return Invalid("scheduled_for is before the restaurant can have the food ready")
 			}
+			if id := body.SecondRestaurantID; id != nil {
+				if _, ok := e.st.restaurants[*id]; !ok || *id == body.RestaurantID {
+					return Invalid("second_restaurant_id must name another known restaurant")
+				}
+			}
 			return nil
 		},
 		body: body,
@@ -199,29 +186,8 @@ func (e *Engine) PlaceOrder(call Call, body PlaceOrderBody, invalid *Error) Resp
 func (e *Engine) place(who caller, body PlaceOrderBody, ch *changes) (Response, *Error) {
 	st := e.st
 	w := &st.world
-	rest := &w.Restaurants[st.restaurants[body.RestaurantID]]
 	idx := len(w.Orders)
-	ready := body.At + rest.PrepSeconds
-	if body.ScheduledFor != nil {
-		ready = *body.ScheduledFor
-	}
-	w.Orders = append(w.Orders, model.Order{
-		ID:           orderID(idx),
-		CustomerID:   who.id,
-		RestaurantID: rest.ID,
-		Pickup:       rest.Location,
-		Dropoff:      body.Dropoff,
-		Price:        body.Price,
-		Status:       model.Placed,
-		PlacedAt:     body.At,
-		ReadyAt:      ready,
-		Scheduled:    body.ScheduledFor != nil,
-		PromisedBy:   ready + w.Traffic.Travel(rest.Location, body.Dropoff, ready) + model.PromiseSlack,
-		Courier:      model.NoIndex,
-		DispatchedAt: model.NoTime,
-		PickedUpAt:   model.NoTime,
-		DeliveredAt:  model.NoTime,
-	})
+	w.Orders = append(w.Orders, st.newOrder(idx, who.id, body))
 	if !e.policy.Admit(w, body.At, idx) {
 		w.Orders = w.Orders[:idx]
 		return Response{}, errNoCapacity
@@ -234,125 +200,51 @@ func (e *Engine) place(who caller, body PlaceOrderBody, ch *changes) (Response, 
 	return jsonResponse(http.StatusCreated, placeResult{st.liveOrderView(idx), done}), nil
 }
 
-// Report handles POST /couriers/{courier_id}/reports.
-func (e *Engine) Report(call Call, courierID string, body ReportBody, invalid *Error) Response {
-	return e.run(command{
-		call: call,
-		// A courier may only report for itself, so for any caller that passes
-		// this check the courier in the path exists.
-		allowed: func(c caller) bool { return c.role == roleCourier && c.id == courierID },
-		invalid: invalid,
-		body:    body,
-		at:      body.At,
-		stale: func(who caller) bool {
-			return e.st.staleReport(who.courier, body)
-		},
-		apply: func(who caller, ch *changes) (Response, *Error) {
-			return e.report(who.courier, body, ch)
-		},
-	})
-}
-
-// staleReport reports whether a courier's report is too old. A report may be
-// late, that is, carry an at below the highest accepted: the app had no signal
-// when the courier made the stop. It may still not go back behind the courier's
-// previous accepted report, nor claim a pickup before the order was dispatched.
-func (st *state) staleReport(ci int, body ReportBody) bool {
-	if body.At < st.world.Couriers[ci].ReportedAt {
-		return true
-	}
-	if body.Event != EventPickedUp {
-		return false
-	}
-	i, known := st.orders[body.OrderID]
-	// An order not dispatched has no dispatch time, which is below every at.
-	return known && body.At < st.world.Orders[i].DispatchedAt
-}
-
-func (e *Engine) report(ci int, body ReportBody, ch *changes) (Response, *Error) {
-	st := e.st
+// newOrder builds the order a customer asks for. The food is ready after the
+// restaurant's preparation time, or when the customer wants it; the promise
+// allows for the trips from the first restaurant, past the second if there is
+// one, to the customer, at the rate in force once all of it is ready.
+func (st *state) newOrder(idx int, customer string, body PlaceOrderBody) model.Order {
 	w := &st.world
-	c := &w.Couriers[ci]
-	oi := model.NoIndex
-	for _, i := range c.Held {
-		if w.Orders[i].ID == body.OrderID {
-			oi = i
-		}
+	rest := &w.Restaurants[st.restaurants[body.RestaurantID]]
+	o := model.Order{
+		ID:               orderID(idx),
+		CustomerID:       customer,
+		RestaurantID:     rest.ID,
+		Pickup:           rest.Location,
+		Dropoff:          body.Dropoff,
+		Price:            body.Price,
+		Status:           model.Placed,
+		PlacedAt:         body.At,
+		ReadyAt:          body.At + rest.PrepSeconds,
+		Courier:          model.NoIndex,
+		DispatchedAt:     model.NoTime,
+		PickedUpAt:       model.NoTime,
+		SecondPickedUpAt: model.NoTime,
+		DeliveredAt:      model.NoTime,
 	}
-	if oi == model.NoIndex {
-		return Response{}, errWrongOrder
+	if body.ScheduledFor != nil {
+		o.Scheduled, o.ReadyAt = true, *body.ScheduledFor
 	}
-	stop := model.Stop{Order: oi, Pickup: body.Event == EventPickedUp}
-	if len(c.Route) == 0 || c.Route[0] != stop {
-		return Response{}, errWrongState
+	if body.SecondRestaurantID == nil {
+		o.PromisedBy = o.ReadyAt + w.Traffic.Travel(o.Pickup, o.Dropoff, o.ReadyAt) + model.PromiseSlack
+		return o
 	}
-	o := &w.Orders[oi]
-	if stop.Pickup && body.At < o.ReadyAt {
-		return Response{}, errNotReady
+	second := &w.Restaurants[st.restaurants[*body.SecondRestaurantID]]
+	o.SecondRestaurantID, o.Second = second.ID, second.Location
+	o.SecondReadyAt = body.At + second.PrepSeconds
+	if o.Scheduled {
+		o.SecondReadyAt = o.ReadyAt
 	}
-
-	here := o.Location(stop.Pickup)
-	st.shareLeg(c, here, ch)
-	c.Location = here
-	// A late report does not lower the highest accepted at, and the courier
-	// leaves for its next stop when the response reaches it: at that time.
-	st.at = max(st.at, body.At)
-	c.LeftAt = st.at
-	c.ReportedAt = body.At
-	c.Route = slices.Delete(c.Route, 0, 1)
-	if plan := w.Plan.Queues[ci]; slices.Contains(plan, stop) {
-		w.Plan.Queues[ci] = slices.DeleteFunc(plan, func(s model.Stop) bool { return s == stop })
-	}
-	if stop.Pickup {
-		o.Status = model.PickedUp
-		o.PickedUpAt = body.At
-	} else {
-		o.Status = model.Delivered
-		o.DeliveredAt = body.At
-		c.Held = slices.DeleteFunc(c.Held, func(i int) bool { return i == oi })
-		c.DeliveredCount++
-		st.settle(oi, c.ID)
-	}
-	ch.order(oi)
-	ch.courier(ci)
-	done := e.dispatch(model.OnReport, ci, ch)
-	return jsonResponse(http.StatusOK, reportResult{st.courierView(ci), done}), nil
+	ready := max(o.ReadyAt, o.SecondReadyAt)
+	o.PromisedBy = ready + w.Traffic.Travel(o.Pickup, o.Second, ready) +
+		w.Traffic.Travel(o.Second, o.Dropoff, ready) + model.PromiseSlack
+	return o
 }
 
-// shareLeg pays the leg that ends at the stop being reported to the orders that
-// were on board when the courier left for it.
-func (st *state) shareLeg(c *model.Courier, to model.Location, ch *changes) {
-	var onBoard []int
-	for _, i := range c.Held {
-		if st.world.Orders[i].Status == model.PickedUp {
-			onBoard = append(onBoard, i)
-		}
-	}
-	if len(onBoard) == 0 {
-		return
-	}
-	share := model.LegShare(c.Location, to, len(onBoard))
-	for _, i := range onBoard {
-		st.world.Orders[i].Pay += share
-		ch.order(i)
-	}
-}
-
-// settle splits the price of a delivered order and enters it in the ledger.
-func (st *state) settle(oi int, courierID string) {
-	o := &st.world.Orders[oi]
-	rest, fee, platform := model.Split(o.Price, o.Pay)
-	st.ledgerPos[o.ID] = len(st.ledger)
-	st.ledgerOrder = append(st.ledgerOrder, oi)
-	st.ledger = append(st.ledger, model.LedgerEntry{
-		OrderID:      o.ID,
-		CourierID:    courierID,
-		RestaurantID: o.RestaurantID,
-		Price:        o.Price,
-		Restaurant:   rest,
-		Courier:      fee,
-		Platform:     platform,
-	})
+// TickBody is the body of POST /ticks.
+type TickBody struct {
+	At int64 `json:"at"`
 }
 
 // Tick handles POST /ticks.
@@ -368,4 +260,48 @@ func (e *Engine) Tick(call Call, body TickBody, invalid *Error) Response {
 			return jsonResponse(http.StatusOK, e.dispatch(model.OnTick, model.NoIndex, ch)), nil
 		},
 	})
+}
+
+// CancelBody is the body of POST /orders/{order_id}/cancel.
+type CancelBody struct {
+	At int64 `json:"at"`
+}
+
+// Cancel handles POST /orders/{order_id}/cancel.
+func (e *Engine) Cancel(call Call, orderID string, body CancelBody, invalid *Error) Response {
+	return e.run(command{
+		call:    call,
+		allowed: func(c caller) bool { return c.role == roleCustomer },
+		// Another customer's order is no order to this one.
+		found: func(c caller) *Error {
+			if i, ok := e.st.orders[orderID]; !ok || e.st.world.Orders[i].CustomerID != c.id {
+				return NotFound("no such order")
+			}
+			return nil
+		},
+		invalid: invalid,
+		body:    body,
+		at:      body.At,
+		apply: func(_ caller, ch *changes) (Response, *Error) {
+			return e.cancel(e.st.orders[orderID], body.At, ch)
+		},
+	})
+}
+
+func (e *Engine) cancel(oi int, at int64, ch *changes) (Response, *Error) {
+	st := e.st
+	w := &st.world
+	o := &w.Orders[oi]
+	if o.Status != model.Placed {
+		return Response{}, errTooLate
+	}
+	st.at = at
+	o.Status, o.CancelledAt = model.Cancelled, at
+	if pos, ok := slices.BinarySearch(w.Pending, oi); ok {
+		w.Pending = slices.Delete(w.Pending, pos, pos+1)
+	}
+	ch.order(oi)
+	e.policy.Revise(w, st.at, model.Change{Cancelled: oi, Courier: model.NoIndex})
+	done := e.dispatch(model.OnCancel, model.NoIndex, ch)
+	return jsonResponse(http.StatusOK, placeResult{st.liveOrderView(oi), done}), nil
 }

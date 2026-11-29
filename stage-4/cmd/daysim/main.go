@@ -3,7 +3,7 @@
 // is checked against the dispatch, route and payment rules.
 //
 //	go run ./cmd/daysim -seeds 5
-//	go run ./cmd/daysim -suite conditions -seeds 5
+//	go run ./cmd/daysim -suite disruptions -seeds 5
 //	go run ./cmd/daysim -seeds 3 -only full -set Alpha=1.2,Lead=60
 package main
 
@@ -26,7 +26,9 @@ func main() {
 	first := flag.Uint64("first", 1, "first seed")
 	only := flag.String("only", "", "run only scenarios whose name contains one of these comma separated parts")
 	set := flag.String("set", "", "override planner parameters, e.g. Alpha=1.2,Lead=60")
-	suite := flag.String("suite", "plain", "plain, holdout, conditions or unseen")
+	suite := flag.String("suite", "plain", "plain, holdout, conditions, unseen, disruptions or disruptions-unseen")
+	with := flag.String("with", "", "override fields of every scenario, e.g. Cancels=0,Two=0.5")
+	brief := flag.Bool("brief", false, "one line per scenario")
 	flag.Parse()
 
 	params := planner.Default()
@@ -35,6 +37,7 @@ func main() {
 	}
 	suites := map[string]func() []sim.Scenario{
 		"plain": sim.Scenarios, "holdout": sim.Holdout, "conditions": sim.Conditions, "unseen": sim.Unseen,
+		"disruptions": sim.Disruptions, "disruptions-unseen": sim.DisruptionsUnseen,
 	}
 	pick, ok := suites[*suite]
 	if !ok {
@@ -50,6 +53,11 @@ func main() {
 			}
 		}
 	}
+	for i := range scenarios {
+		if err := override(&scenarios[i], *with); err != nil {
+			log.Fatal(err)
+		}
+	}
 	list := make([]uint64, *seeds)
 	for i := range list {
 		list[i] = *first + uint64(i)
@@ -58,10 +66,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if *brief {
+		sim.PrintBrief(os.Stdout, rows)
+		return
+	}
 	sim.Print(os.Stdout, rows)
 }
 
-func override(p *planner.Params, spec string) error {
+// override sets fields of the struct p points to from name=value pairs.
+func override(p any, spec string) error {
 	if spec == "" {
 		return nil
 	}
@@ -70,10 +83,12 @@ func override(p *planner.Params, spec string) error {
 		name, value, _ := strings.Cut(item, "=")
 		f := v.FieldByName(name)
 		if !f.IsValid() {
-			return fmt.Errorf("unknown parameter %q", name)
+			return fmt.Errorf("unknown field %q", name)
 		}
 		var err error
 		switch f.Kind() {
+		case reflect.String:
+			f.SetString(value)
 		case reflect.Float64:
 			var x float64
 			x, err = strconv.ParseFloat(value, 64)

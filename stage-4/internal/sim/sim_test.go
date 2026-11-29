@@ -56,6 +56,7 @@ func scaled(s sim.Scenario, orders int) sim.Scenario {
 // the days of each shape the planner must not end behind the starting policy.
 func TestConditionsRulesAndBaseline(t *testing.T) {
 	scenarios := append(sim.Conditions(), sim.Unseen()...)
+	scenarios = append(append(scenarios, sim.Disruptions()...), sim.DisruptionsUnseen()...)
 	if testing.Short() {
 		scenarios = scenarios[len(scenarios)-4:]
 	}
@@ -64,7 +65,7 @@ func TestConditionsRulesAndBaseline(t *testing.T) {
 		t.Run(s.Name, func(t *testing.T) {
 			t.Parallel()
 			var base, mine sim.Result
-			late := 0
+			late, cancelled, offline, undone := 0, 0, 0, 0
 			for seed := uint64(1); seed <= 4; seed++ {
 				day := s.Generate(seed)
 				b, err := sim.RunChecked(day, engine.NewVolatile(sim.Baseline{}), 25)
@@ -77,6 +78,10 @@ func TestConditionsRulesAndBaseline(t *testing.T) {
 				}
 				base.Value, mine.Value = base.Value+b.Value, mine.Value+o.Value
 				late += o.Late
+				cancelled, offline, undone = cancelled+o.Cancelled, offline+o.Offline, undone+o.Undone
+			}
+			if s.Cancels > 0 && cancelled == 0 || s.Offline > 0 && offline == 0 || s.Undo > 0 && undone == 0 {
+				t.Errorf("%d cancellations, %d couriers offline, %d reports taken back", cancelled, offline, undone)
 			}
 			if mine.Value < base.Value {
 				t.Errorf("planner %d is behind the baseline %d", mine.Value, base.Value)
@@ -147,6 +152,11 @@ func (s *interrupted) disturb() {
 	}
 }
 
+func (s *interrupted) Cancel(c engine.Call, id string, b engine.CancelBody, e *engine.Error) engine.Response {
+	s.disturb()
+	return s.Engine.Cancel(c, id, b, e)
+}
+
 func (s *interrupted) PlaceOrder(c engine.Call, b engine.PlaceOrderBody, e *engine.Error) engine.Response {
 	s.disturb()
 	return s.Engine.PlaceOrder(c, b, e)
@@ -166,12 +176,12 @@ func (s *interrupted) Tick(c engine.Call, b engine.TickBody, e *engine.Error) en
 // undisturbed, and expects the same outcome: a plain day, and one with traffic,
 // shifts, scheduled orders and late reports.
 func TestRestartsAndImportsDoNotChangeDecisions(t *testing.T) {
-	for _, s := range append(sim.Holdout(), sim.Conditions()...) {
+	for _, s := range append(append(sim.Holdout(), sim.Conditions()...), sim.Disruptions()...) {
 		switch s.Name {
 		case "short-hops":
 			s.Orders = 900
 			s.Day = 3 * 3600
-		case "all-mid":
+		case "all-mid", "all-four-mid", "new-overload":
 			s = scaled(s, 900)
 		default:
 			continue
@@ -195,7 +205,8 @@ func undisturbed(t *testing.T, day sim.Day) {
 		t.Fatal(err)
 	}
 	if got.Value != want.Value || got.Accepted != want.Accepted || got.Delivered != want.Delivered ||
-		got.OnTime != want.OnTime || got.Requests != want.Requests {
+		got.OnTime != want.OnTime || got.Requests != want.Requests || got.Returned != want.Returned ||
+		got.Undone != want.Undone || got.Cancelled != want.Cancelled {
 		t.Fatalf("disturbed day: %+v\nundisturbed: %+v", got, want)
 	}
 	if want.Accepted == want.Orders {

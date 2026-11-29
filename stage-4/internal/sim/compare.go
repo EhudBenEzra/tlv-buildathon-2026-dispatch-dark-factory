@@ -48,6 +48,10 @@ func (r *Result) add(x Result) {
 	r.Lost += x.Lost
 	r.Shared += x.Shared
 	r.Late += x.Late
+	r.Cancelled += x.Cancelled
+	r.Offline += x.Offline
+	r.Returned += x.Returned
+	r.Undone += x.Undone
 	r.Requests += x.Requests
 	r.MaxCall = max(r.MaxCall, x.MaxCall)
 	r.TotalCall += x.TotalCall
@@ -133,4 +137,21 @@ func Print(w io.Writer, rows []Row) {
 			(o.TotalCall / time.Duration(max(o.Requests, 1))).Round(time.Microsecond), o.MaxCall.Round(100*time.Microsecond))
 	}
 	fmt.Fprintf(w, "\nMean gap closed over scenarios: %+.2f%%\n", 100*gaps/float64(len(rows)))
+}
+
+// PrintBrief writes one line per scenario: the share of the baseline's distance
+// to delivering everything on time that was closed, over all seeds and on the
+// worst of them, and the value gained over the baseline.
+func PrintBrief(w io.Writer, rows []Row) {
+	var gaps, gains float64
+	for _, r := range rows {
+		gain := float64(r.Ours.Value-r.Base.Value) / float64(max(r.Ours.Offered, 1))
+		gaps += Gap(r.Base, r.Ours)
+		gains += gain
+		fmt.Fprintf(w, "%-26s gap %+7.1f%%  worst %+7.1f%%  gain %+6.2f%% of offered  cancelled %d/%d\n",
+			r.Scenario.Name, 100*Gap(r.Base, r.Ours), 100*r.WorstSeedGap, 100*gain,
+			r.Base.Cancelled/r.Seeds, r.Ours.Cancelled/r.Seeds)
+	}
+	n := float64(max(len(rows), 1))
+	fmt.Fprintf(w, "mean gap %+.2f%%  mean gain %+.3f%% of offered\n", 100*gaps/n, 100*gains/n)
 }

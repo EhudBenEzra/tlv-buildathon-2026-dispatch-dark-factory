@@ -11,15 +11,15 @@ import (
 // whole orders.
 
 type stage1Snapshot struct {
-	Restaurants []model.Restaurant  `json:"restaurants"`
-	Couriers    []stage1Courier     `json:"couriers"`
-	Customers   []model.Customer    `json:"customers"`
-	OpsToken    string              `json:"ops_token"`
-	Orders      []stage1Order       `json:"orders"`
-	Ledger      []model.LedgerEntry `json:"ledger"`
-	At          int64               `json:"at"`
-	Replies     []*idemRecord       `json:"replies"`
-	Plan        stage1Plan          `json:"plan"`
+	Restaurants []model.Restaurant `json:"restaurants"`
+	Couriers    []stage1Courier    `json:"couriers"`
+	Customers   []model.Customer   `json:"customers"`
+	OpsToken    string             `json:"ops_token"`
+	Orders      []stage1Order      `json:"orders"`
+	Ledger      []legacyEntry      `json:"ledger"`
+	At          int64              `json:"at"`
+	Replies     []*idemRecord      `json:"replies"`
+	Plan        stage1Plan         `json:"plan"`
 }
 
 type stage1Courier struct {
@@ -69,7 +69,7 @@ func (old *stage1Snapshot) upgrade() (*stage2Snapshot, error) {
 		Ledger:      old.Ledger,
 		At:          old.At,
 		Replies:     old.Replies,
-		Plan:        model.Plan{Stats: old.Plan.Stats},
+		Plan:        legacyPlan{Stats: old.Plan.Stats},
 	}
 	for _, o := range old.Orders {
 		snap.Orders = append(snap.Orders, stage2Order{
@@ -105,10 +105,10 @@ func (old *stage1Snapshot) upgrade() (*stage2Snapshot, error) {
 			courier.Held = []int{c.Order}
 			switch c.Status {
 			case model.ToPickup:
-				courier.Route = []model.Stop{{Order: c.Order, Pickup: true}, {Order: c.Order}}
+				courier.Route = []legacyStop{{Order: c.Order, Pickup: true}, {Order: c.Order}}
 				courier.LeftAt = o.DispatchedAt
 			case model.ToDropoff:
-				courier.Route = []model.Stop{{Order: c.Order}}
+				courier.Route = []legacyStop{{Order: c.Order}}
 				courier.LeftAt = o.PickedUpAt
 			default:
 				return nil, errors.New("unknown courier status")
@@ -117,16 +117,16 @@ func (old *stage1Snapshot) upgrade() (*stage2Snapshot, error) {
 		snap.Couriers = append(snap.Couriers, courier)
 	}
 	for _, queue := range old.Plan.Queues {
-		var plan []model.Stop
+		var plan []legacyStop
 		for _, i := range queue {
-			plan = append(plan, model.Stop{Order: i, Pickup: true}, model.Stop{Order: i})
+			plan = append(plan, legacyStop{Order: i, Pickup: true}, legacyStop{Order: i})
 		}
 		snap.Plan.Queues = append(snap.Plan.Queues, plan)
 	}
 	// The plan of a busy courier starts with the stops of its route.
 	for i, c := range snap.Couriers {
 		if len(c.Route) > 0 && i < len(snap.Plan.Queues) {
-			snap.Plan.Queues[i] = append(append([]model.Stop(nil), c.Route...), snap.Plan.Queues[i]...)
+			snap.Plan.Queues[i] = append(append([]legacyStop(nil), c.Route...), snap.Plan.Queues[i]...)
 		}
 	}
 	return snap, nil

@@ -125,6 +125,7 @@ func (e *Engine) persist(ch *changes, reply *idemRecord) {
 	for _, i := range ch.couriers {
 		rec.Couriers = append(rec.Couriers, courierChange{i, w.Couriers[i]})
 	}
+	rec.Struck = ch.struck
 	rec.Ledger = st.ledger[ch.ledger:]
 	for _, i := range dirty {
 		rec.Queues = append(rec.Queues, queueChange{i, e.shadow[i]})
@@ -137,6 +138,7 @@ func (e *Engine) persist(ch *changes, reply *idemRecord) {
 	rec.Pressure = w.Plan.Stats.Pressure
 	rec.Sharing = w.Plan.Stats.Sharing
 	rec.Lag = w.Plan.Stats.Lag
+	rec.Cancels = w.Plan.Stats.Cancels
 	frame, err := encodeFrame(frameRecord, &rec)
 	if err != nil {
 		// The state has changed and cannot be recorded; recover from disk.

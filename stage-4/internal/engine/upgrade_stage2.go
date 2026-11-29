@@ -7,15 +7,15 @@ import "dispatch/internal/model"
 // every report carried the highest accepted at.
 
 type stage2Snapshot struct {
-	Restaurants []model.Restaurant  `json:"restaurants"`
-	Couriers    []stage2Courier     `json:"couriers"`
-	Customers   []model.Customer    `json:"customers"`
-	OpsToken    string              `json:"ops_token"`
-	Orders      []stage2Order       `json:"orders"`
-	Ledger      []model.LedgerEntry `json:"ledger"`
-	At          int64               `json:"at"`
-	Replies     []*idemRecord       `json:"replies"`
-	Plan        model.Plan          `json:"plan"`
+	Restaurants []model.Restaurant `json:"restaurants"`
+	Couriers    []stage2Courier    `json:"couriers"`
+	Customers   []model.Customer   `json:"customers"`
+	OpsToken    string             `json:"ops_token"`
+	Orders      []stage2Order      `json:"orders"`
+	Ledger      []legacyEntry      `json:"ledger"`
+	At          int64              `json:"at"`
+	Replies     []*idemRecord      `json:"replies"`
+	Plan        legacyPlan         `json:"plan"`
 }
 
 type stage2Courier struct {
@@ -25,7 +25,7 @@ type stage2Courier struct {
 	Location       model.Location `json:"location"`
 	DeliveredCount int            `json:"delivered_count"`
 	Held           []int          `json:"held"`
-	Route          []model.Stop   `json:"route"`
+	Route          []legacyStop   `json:"route"`
 	LeftAt         int64          `json:"left_at"`
 }
 
@@ -47,12 +47,13 @@ type stage2Order struct {
 	Pay          int64             `json:"pay"`
 }
 
-// upgrade converts a stage 2 state. Routes, the times couriers set out and the
+// upgrade converts a stage 2 state to a stage 3 one, as the stage 3 service did.
+// Routes, the times couriers set out and the
 // policy's plan carry over, and so do stored responses, byte for byte, so that
 // repeats receive them as they were. Each courier's last report is the latest
 // pickup or delivery on record for it, because every accepted report left one.
-func (old *stage2Snapshot) upgrade() *snapshot {
-	snap := &snapshot{
+func (old *stage2Snapshot) upgrade() *stage3Snapshot {
+	snap := &stage3Snapshot{
 		Restaurants: old.Restaurants,
 		Customers:   old.Customers,
 		OpsToken:    old.OpsToken,
@@ -62,7 +63,7 @@ func (old *stage2Snapshot) upgrade() *snapshot {
 		Plan:        old.Plan,
 	}
 	for _, c := range old.Couriers {
-		snap.Couriers = append(snap.Couriers, model.Courier{
+		snap.Couriers = append(snap.Couriers, stage3Courier{
 			ID:             c.ID,
 			Token:          c.Token,
 			Capacity:       c.Capacity,
@@ -74,7 +75,7 @@ func (old *stage2Snapshot) upgrade() *snapshot {
 		})
 	}
 	for _, o := range old.Orders {
-		snap.Orders = append(snap.Orders, model.Order{
+		snap.Orders = append(snap.Orders, stage3Order{
 			ID:           o.ID,
 			CustomerID:   o.CustomerID,
 			RestaurantID: o.RestaurantID,

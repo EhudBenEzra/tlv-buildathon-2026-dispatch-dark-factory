@@ -43,6 +43,8 @@ type Stats struct {
 	// Lag is a moving average of the seconds a courier waits at a stop for its
 	// report to get through, in 1/1024 s.
 	Lag int64 `json:"lag,omitempty"`
+	// Cancels counts the orders customers have cancelled.
+	Cancels int64 `json:"cancels,omitempty"`
 }
 
 // Add appends a sample, overwriting the oldest one once the ring is full.
@@ -88,7 +90,20 @@ const (
 	OnPlace Trigger = iota
 	OnReport
 	OnTick
+	OnCancel
 )
+
+// Change is something that happened to the world which a policy's plan has to
+// follow before the policy is next asked to dispatch.
+type Change struct {
+	Cancelled int // the order that was cancelled, NoIndex if none was
+	// Courier went offline, or took back its last report, and NoIndex otherwise.
+	Courier  int
+	Returned []int // orders the courier held that went back to placed
+	// TakenBack is the stop whose report the courier took back: it is on its way
+	// there again. It is nil when the courier went offline.
+	TakenBack *Stop
+}
 
 // Policy decides which orders are accepted, which courier carries which order and
 // in which sequence. Implementations must be deterministic functions of the World
@@ -98,10 +113,12 @@ type Policy interface {
 	// A policy that returns false may record demand statistics but must leave the
 	// queues untouched.
 	Admit(w *World, now int64, idx int) bool
+	// Revise adjusts the plan to a change, already applied to the world.
+	Revise(w *World, now int64, change Change)
 	// Dispatch returns what to do at time now, the highest accepted at. reporter
 	// is the courier whose report is being answered, and may have its whole route
 	// reordered; it is NoIndex for other requests. Any other courier with a route
-	// is on its way and keeps its next stop. Only a courier on shift at now may be
-	// given an order.
+	// is on its way and keeps its next stop. Only a courier on shift at now and
+	// not offline may be given an order.
 	Dispatch(w *World, now int64, trigger Trigger, reporter int) Decision
 }

@@ -190,7 +190,8 @@ func decode(data []byte, read func(c *checker, v any)) *engine.Error {
 
 func parsePlaceOrder(data []byte) (body engine.PlaceOrderBody, fail *engine.Error) {
 	fail = decode(data, func(c *checker, v any) {
-		m := c.objectWith(v, "body", []string{"scheduled_for"}, "restaurant_id", "dropoff", "price", "at")
+		m := c.objectWith(v, "body", []string{"scheduled_for", "second_restaurant_id"},
+			"restaurant_id", "dropoff", "price", "at")
 		body.RestaurantID = c.text(m["restaurant_id"], "restaurant_id")
 		body.Dropoff = c.location(m["dropoff"], "dropoff")
 		body.Price = c.integer(m["price"], "price", model.MinPrice, model.MaxPrice)
@@ -199,18 +200,41 @@ func parsePlaceOrder(data []byte) (body engine.PlaceOrderBody, fail *engine.Erro
 			t := c.integer(v, "scheduled_for", 0, model.MaxTime)
 			body.ScheduledFor = &t
 		}
+		if v, present := m["second_restaurant_id"]; present {
+			id := c.text(v, "second_restaurant_id")
+			body.SecondRestaurantID = &id
+		}
 	})
 	return body, fail
 }
 
+// parseReport reads a courier report. Its event decides the fields: an offline
+// report names no order, every other one does.
 func parseReport(data []byte) (body engine.ReportBody, fail *engine.Error) {
 	fail = decode(data, func(c *checker, v any) {
-		m := c.object(v, "body", "event", "order_id", "at")
-		body.Event = c.text(m["event"], "event")
-		if body.Event != engine.EventPickedUp && body.Event != engine.EventDelivered {
-			c.fail("event must be picked_up or delivered")
+		m, ok := v.(map[string]any)
+		if !ok {
+			c.fail("body must be an object")
+			return
 		}
-		body.OrderID = c.text(m["order_id"], "order_id")
+		body.Event = c.text(m["event"], "event")
+		switch body.Event {
+		case engine.EventOffline:
+			c.object(v, "body", "event", "at")
+		case engine.EventPickedUp, engine.EventSecondPickedUp, engine.EventDelivered, engine.EventUndo:
+			c.object(v, "body", "event", "order_id", "at")
+			body.OrderID = c.text(m["order_id"], "order_id")
+		default:
+			c.fail("event must be picked_up, second_picked_up, delivered, offline or undo")
+		}
+		body.At = c.integer(m["at"], "at", 0, model.MaxTime)
+	})
+	return body, fail
+}
+
+func parseCancel(data []byte) (body engine.CancelBody, fail *engine.Error) {
+	fail = decode(data, func(c *checker, v any) {
+		m := c.object(v, "body", "at")
 		body.At = c.integer(m["at"], "at", 0, model.MaxTime)
 	})
 	return body, fail

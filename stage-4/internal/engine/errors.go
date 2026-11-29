@@ -37,6 +37,7 @@ var (
 	errWrongOrder      = conflict("wrong_order", "this is not the courier's current order")
 	errWrongState      = conflict("wrong_state", "the courier is not in the state this event needs")
 	errNotReady        = conflict("not_ready", "the order is not ready yet")
+	errTooLate         = conflict("too_late", "only an order that is placed can be cancelled")
 )
 
 // Response is a finished HTTP response. A nil body means no content.

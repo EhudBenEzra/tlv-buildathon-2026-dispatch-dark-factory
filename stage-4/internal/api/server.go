@@ -108,6 +108,11 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) engine.Response {
 		q, bad := query(r)
 		return s.engine.ListOrders(token(r), q, bad)
 
+	case len(parts) == 3 && parts[0] == "orders" && parts[2] == "cancel" && post:
+		data, tooBig := readBody(w, r, maxBody)
+		body, fail := parseCancel(data)
+		return s.engine.Cancel(call(r), parts[1], body, first(tooBig, fail))
+
 	case len(parts) == 2 && parts[0] == "orders" && get:
 		q, bad := query(r)
 		return s.engine.GetOrder(token(r), parts[1], q, bad)

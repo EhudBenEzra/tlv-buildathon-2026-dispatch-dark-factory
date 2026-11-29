@@ -32,6 +32,12 @@ type Scenario struct {
 	Ahead     int64   // how far past the earliest possible time they may be wanted
 	Late      float64 // share of reports that reach the service late
 	LateMax   int64   // longest such delay, 600 seconds if 0
+
+	Two     float64 // share of orders from two restaurants
+	Cancels float64 // share of orders whose customer tries to cancel them
+	Patient int64   // longest a customer waits before cancelling, 900 seconds if 0
+	Offline float64 // share of couriers that go offline during the day
+	Undo    float64 // share of stops first reported by mistake and then taken back
 }
 
 // Day is one generated day.
@@ -39,21 +45,57 @@ type Day struct {
 	Reset  engine.ResetBody
 	Orders []OrderRequest // ascending by At
 
+	// Offline holds, per courier, when it stops taking work, 0 for never.
+	Offline []int64
+
 	seed    uint64
 	late    float64
 	lateMax int64
+	undo    float64
+}
+
+// stream is the random numbers that belong to one stop of an order: they depend
+// only on the day, the order and the stop, so that every policy meets the same
+// luck.
+func (d *Day) stream(salt uint64, request int, s string) *rand.Rand {
+	n := uint64(request) * 4
+	switch s {
+	case engine.ActionPickup:
+		n++
+	case engine.ActionSecondPickup:
+		n += 2
+	}
+	return rand.New(rand.NewPCG(d.seed^salt, n))
+}
+
+// mistake reports whether the courier app reports this stop by mistake before
+// making it, how far into the leg and how long until it takes the report back.
+func (d *Day) mistake(request int, action string) (ok bool, into float64, until int64) {
+	if d.undo == 0 {
+		return false, 0, 0
+	}
+	r := d.stream(0x7f4a7c15, request, action)
+	if r.Float64() >= d.undo {
+		return false, 0, 0
+	}
+	return true, r.Float64(), 1 + r.Int64N(180)
 }
 
 // delay is how long the report of one stop of an order is held up, 0 mostly. It
 // depends only on the day, the order and the stop, so that every policy meets the
 // same gaps in signal.
-func (d *Day) delay(request int, pickup bool) int64 {
+func (d *Day) delay(request int, action string) int64 {
 	if d.late == 0 {
 		return 0
 	}
+	// The two kinds of stop of a one-restaurant order draw as they did before
+	// there was a third.
 	stream := uint64(request) * 2
-	if pickup {
+	switch action {
+	case engine.ActionPickup:
 		stream++
+	case engine.ActionSecondPickup:
+		stream += 1 << 40
 	}
 	r := rand.New(rand.NewPCG(d.seed^0x5bd1e995, stream))
 	if r.Float64() >= d.late {
@@ -70,6 +112,9 @@ type OrderRequest struct {
 	Price      int64
 	Scheduled  bool
 	Ahead      int64 // a scheduled order's time past the earliest possible one
+	Two        bool  // part of it comes from Second
+	Second     int
+	CancelIn   int64 // how long after placing it the customer cancels, 0 for never
 }
 
 // Generate builds the day a scenario and seed describe.
@@ -101,7 +146,7 @@ func (s Scenario) Generate(seed uint64) Day {
 		prepMin, prepMax = 300, 1500
 	}
 
-	d := Day{seed: seed, late: s.Late, lateMax: s.LateMax}
+	d := Day{seed: seed, late: s.Late, lateMax: s.LateMax, undo: s.Undo}
 	if d.lateMax == 0 {
 		d.lateMax = 600
 	}
@@ -164,8 +209,48 @@ func (s Scenario) Generate(seed uint64) Day {
 	for i := range d.Reset.Couriers {
 		d.Reset.Couriers[i].Shift = shiftOf(s.Shifts, i, len(d.Reset.Couriers), s.Day, extra)
 	}
+	s.disrupt(&d)
 	slices.SortStableFunc(d.Orders, func(a, b OrderRequest) int { return int(a.At - b.At) })
 	return d
+}
+
+// disrupt adds what goes wrong on a day, and the second restaurants, drawn apart
+// from everything else for the same reason as above.
+func (s Scenario) disrupt(d *Day) {
+	r := rand.New(rand.NewPCG(d.seed, 0x94d049bb133111eb))
+	patient := s.Patient
+	if patient == 0 {
+		patient = 900
+	}
+	for i := range d.Orders {
+		o := &d.Orders[i]
+		if len(d.Reset.Restaurants) > 1 && r.Float64() < s.Two {
+			// The nearest of a few, since a second restaurant is usually close.
+			first := d.Reset.Restaurants[o.Restaurant].Location
+			best := -1
+			for range 6 {
+				j := r.IntN(len(d.Reset.Restaurants) - 1)
+				if j >= o.Restaurant {
+					j++
+				}
+				if best < 0 || model.Blocks(first, d.Reset.Restaurants[j].Location) <
+					model.Blocks(first, d.Reset.Restaurants[best].Location) {
+					best = j
+				}
+			}
+			o.Two, o.Second = true, best
+		}
+		if r.Float64() < s.Cancels {
+			o.CancelIn = 1 + r.Int64N(patient)
+		}
+	}
+	d.Offline = make([]int64, len(d.Reset.Couriers))
+	// The last courier stays, so that a day can always be finished.
+	for i := range max(len(d.Offline)-1, 0) {
+		if r.Float64() < s.Offline {
+			d.Offline[i] = 1 + int64((0.05+0.85*r.Float64())*float64(s.Day))
+		}
+	}
 }
 
 // Capacity mixes of the scenarios.

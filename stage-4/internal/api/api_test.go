@@ -178,12 +178,12 @@ func TestOrderObjectAndTimes(t *testing.T) {
 	}
 	for _, f := range []string{"order_id", "customer_id", "restaurant_id", "dropoff", "price", "status", "placed_at",
 		"ready_at", "promised_by", "courier_id", "dispatched_at", "picked_up_at", "delivered_at",
-		"scheduled_for", "eta"} {
+		"scheduled_for", "eta", "cancelled_at", "second_restaurant_id", "second_ready_at", "second_picked_up_at"} {
 		if _, ok := o[f]; !ok {
 			t.Errorf("order lacks %s", f)
 		}
 	}
-	if len(o) != 15 || o["picked_up_at"] != nil || o["delivered_at"] != nil || o["scheduled_for"] != nil {
+	if len(o) != 19 || o["picked_up_at"] != nil || o["delivered_at"] != nil || o["scheduled_for"] != nil {
 		t.Errorf("unexpected order fields: %v", o)
 	}
 }
@@ -367,7 +367,8 @@ func TestLifecycleReportsAndMoney(t *testing.T) {
 
 	ledger := s.get("/ledger", "ops")
 	want := `{"entries":[{"order_id":"` + id + `","courier_id":"` + courier +
-		`","restaurant_id":"r1","price":8400,"restaurant":5880,"courier":860,"platform":1660}],"has_more":false}`
+		`","restaurant_id":"r1","price":8400,"restaurant":5880,"courier":860,"platform":1660,` +
+		`"second_restaurant_id":null,"second_restaurant":0}],"has_more":false}`
 	if ledger.raw != want {
 		t.Fatalf("ledger %s, want %s", ledger.raw, want)
 	}
@@ -685,11 +686,12 @@ func TestExportImport(t *testing.T) {
 	i := strings.Index(exported.raw, `"state":"`) + 40
 	flipped[i] = map[bool]byte{true: 'B', false: 'A'}[flipped[i] == 'A']
 	for _, bad := range []string{``, `{}`, `[]`, `{"state":"x"}`, tampered, string(flipped),
-		strings.Replace(exported.raw, `"version":4`, `"version":5`, 1),
+		strings.Replace(exported.raw, `"version":5`, `"version":6`, 1),
 		// The state of this service is not that of an earlier one.
-		strings.Replace(exported.raw, `"version":4`, `"version":3`, 1),
-		strings.Replace(exported.raw, `"version":4`, `"version":2`, 1),
-		strings.Replace(exported.raw, `"version":4`, `"version":4,"extra":1`, 1)} {
+		strings.Replace(exported.raw, `"version":5`, `"version":4`, 1),
+		strings.Replace(exported.raw, `"version":5`, `"version":3`, 1),
+		strings.Replace(exported.raw, `"version":5`, `"version":2`, 1),
+		strings.Replace(exported.raw, `"version":5`, `"version":5,"extra":1`, 1)} {
 		expect(t, target.do("POST", "/_test/import", "", "", bad), 422, "validation_failed")
 		check()
 	}
