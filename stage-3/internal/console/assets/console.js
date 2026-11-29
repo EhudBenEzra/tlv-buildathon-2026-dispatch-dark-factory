@@ -213,8 +213,10 @@
 
     const hours = courier.shift ? `${courier.shift.start}-${courier.shift.end}` : '';
     const shift = tagged(element('span', 'shift', hours), `courier-${id}-shift`);
-    // Times too long for their column take a line of their own.
+    // Times too long for their column take a line of their own; a courier
+    // without a shift needs no room for one.
     row.classList.toggle('long-shift', hours.length > 13);
+    row.classList.toggle('no-shift', hours === '');
     row.append(shift);
 
     const route = tagged(element('span', 'route'), `courier-${id}-route`);

@@ -281,6 +281,66 @@ def check_layout(browser, service, base, shots, ok):
     context.close()
 
 
+# Where the parts of every courier row stand, and how many lines its route takes.
+ALIGNMENT = """() => [...document.querySelectorAll('.courier-grid.row')].map(row => {
+  const box = (s) => row.querySelector(s).getBoundingClientRect();
+  const range = document.createRange();
+  range.selectNodeContents(row.querySelector('.route'));
+  const tops = [...range.getClientRects()].filter(r => r.width > 0).map(r => r.top).sort((a, b) => a - b);
+  const lines = tops.filter((t, i) => i === 0 || t - tops[i - 1] > 8).length;
+  const mid = (b) => (b.top + b.bottom) / 2;
+  const id = box('.id'), badge = box('.badge'), load = box('.load'), shift = box('.shift');
+  const text = row.querySelector('.shift').textContent;
+  return {courier: row.dataset.testid, shift: text, lines: Math.max(lines, 1),
+          badge: mid(badge) - mid(id), load: mid(load) - mid(id),
+          pair: text ? (load.top + shift.bottom) / 2 - mid(id) : 0,
+          below: text ? shift.top - load.bottom : 0};
+})"""
+
+
+def check_alignment(browser, service, base, shots, ok):
+    """The load stands level with the courier id and status. With a shift, the load
+    and the shift stand one above the other, centred on them together; a shift too
+    long for that takes a line of its own under a level row."""
+    days = {"no-shifts": [None],
+            "mixed-shifts": [None, {"start": 0, "end": 28800}, None, {"start": 0, "end": 9007199254740991},
+                             {"start": 0, "end": 86400}, {"start": 86400, "end": 90000}]}
+    context = browser.new_context(viewport={"width": 1280, "height": 720})
+    page = context.new_page()
+    page.goto(base + "/console")
+    for day, shifts in days.items():
+        seed(service, 36, 6, 150, ids=["a rather long courier name that takes several lines"], horizon=600,
+             shifts=shifts)
+        open_with(page, OPS)
+        expect(tid(page, "couriers").locator(":scope > *")).to_have_count(36)
+        settled(page)
+        seen = {}
+        for width, height in WIDTHS:
+            page.set_viewport_size({"width": width, "height": height})
+            page.wait_for_timeout(60)
+            page.evaluate("window.scrollTo(0, 0)")
+            for row in page.evaluate(ALIGNMENT):
+                kind = "none" if not row["shift"] else "long" if len(row["shift"]) > 13 else "shift"
+                seen.setdefault((kind, width > 720), set()).add(min(row["lines"], 4))
+                where = (day, width, row)
+                assert abs(row["badge"]) <= 1, where
+                if kind == "shift" and width > 720:
+                    assert abs(row["pair"]) <= 3.5 and -1 <= row["below"] <= 6, where
+                else:
+                    assert abs(row["load"]) <= 1, where
+                    assert not row["shift"] or row["below"] >= -1, where
+            if width in (320, 1151, 1280, 1920):
+                page.screenshot(path=shots / f"align-{day}-{width}x{height}.png")
+        wanted = {"none"} if day == "no-shifts" else {"none", "shift", "long"}
+        assert {kind for kind, _ in seen} == wanted, (day, seen)
+        for kind in wanted - {"long"}:
+            assert {1, 2, 3, 4} <= seen[(kind, True)], (day, kind, seen)
+        print(f"    route lines measured, {day}:",
+              {f"{kind} {'desktop' if wide else 'narrow'}": sorted(n) for (kind, wide), n in sorted(seen.items())})
+        ok(f"alignment: load level with the courier at {len(WIDTHS)} sizes, {day.replace('-', ' ')}")
+    context.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", required=True)
@@ -535,6 +595,7 @@ def main():
             ok(f"{label}: no request left the service and the page raised no error")
             context.close()
         check_layout(browser, service, args.url, shots, ok)
+        check_alignment(browser, service, args.url, shots, ok)
         browser.close()
     print(f"PASS  {len(done)} console checks, screenshots in {shots}")
 
