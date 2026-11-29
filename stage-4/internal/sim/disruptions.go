@@ -46,7 +46,8 @@ func Disruptions() []Scenario {
 	}
 }
 
-// DisruptionsUnseen is a second such set, which played no part in tuning.
+// DisruptionsUnseen is a second such set, of other shapes, which set none of the
+// planner's parameters: four of its days served once to reject two further ones.
 func DisruptionsUnseen() []Scenario {
 	const day = 10 * 3600
 	return []Scenario{
