@@ -397,7 +397,7 @@ func main() {
 	}
 	first := stages[0]
 	scenario := sim.Scenario{Restaurants: 6, Couriers: 8, Orders: 90 * (len(stages) + 2), Day: *cut * int64(len(stages)+1),
-		Area: 50, Radius: 18, Scheduled: 0.15, Late: 0.3, Two: 0.25, Cancels: 0.12, Offline: 0.3, Undo: 0.08}
+		Area: 50, Radius: 18, Scheduled: 0.15, Late: 0.3, Two: 0.25, Cancels: 0.12, Offline: 0.5, Undo: 0.08}
 	if first >= 2 {
 		scenario.Seats = []int{1, 2, 3, 4}
 	}
