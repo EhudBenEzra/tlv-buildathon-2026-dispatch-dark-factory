@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/udi/buildathon",
+  "sessions": 3,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 2152,
+      "cache_write": 14223823,
+      "cache_read": 431917545,
+      "output": 1913008,
+      "first": "2026-11-26T15:13:20.181Z",
+      "last": "2026-11-29T20:47:29.066Z",
+      "sessions": 3
+    }
+  }
+}
